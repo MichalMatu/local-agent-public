@@ -55,9 +55,34 @@ class FastpathOperatorTest(unittest.TestCase):
                               self.p["run"].read_bytes().replace(
                                   ops.BASELINE.encode(), b"f" * 40))
 
-    def test_candidate_manifest_matches_new_bundle_length(self):
+    def legacy_bundle(self, candidate):
+        """Synthetic historical package for the frozen 25-entry operator contract."""
+        candidate.mkdir(mode=0o700)
+        files = {}
+        for index in range(24):
+            name = f"fixture_{index:02}.py"
+            data = b"# synthetic historical fixture\n"
+            (candidate / name).write_bytes(data)
+            files[name] = ops.sha256(data)
+        license_data = b"synthetic test license\n"
+        (candidate / "LICENSE").write_bytes(license_data)
+        files["LICENSE"] = ops.sha256(license_data)
+        manifest = {"version": 1, "platform": "termux",
+                    "source_sha": self.sha, "files_sha256": files}
+        (candidate / "manifest.json").write_text(json.dumps(manifest))
+        return manifest
+
+    def test_current_package_is_not_accepted_by_historical_operator(self):
         candidate = self.p["candidate_parent"] / self.sha
         manifest = package(candidate, self.sha)
+        self.assertIn("LICENSE", manifest["files_sha256"])
+        self.assertGreater(len(manifest["files_sha256"]), 25)
+        with self.assertRaisesRegex(ops.Refused, "provenance"):
+            ops.verify_bundle(candidate, self.sha)
+
+    def test_historical_manifest_matches_frozen_bundle_length(self):
+        candidate = self.p["candidate_parent"] / self.sha
+        manifest = self.legacy_bundle(candidate)
         self.assertEqual(len(manifest["files_sha256"]), 25)
         self.assertIn("LICENSE", manifest["files_sha256"])
         ops.verify_bundle(candidate, self.sha)
@@ -77,7 +102,7 @@ class FastpathOperatorTest(unittest.TestCase):
 
     def test_candidate_rejects_modified_or_unlisted_license(self):
         candidate = self.p["candidate_parent"] / self.sha
-        manifest = package(candidate, self.sha)
+        manifest = self.legacy_bundle(candidate)
         license_file = candidate / "LICENSE"
         original = license_file.read_bytes()
         license_file.write_bytes(b"altered license")
@@ -96,7 +121,7 @@ class FastpathOperatorTest(unittest.TestCase):
 
     def test_preserves_old_script_when_preclaim_incomplete(self):
         candidate = self.p["candidate_parent"] / self.sha
-        package(candidate, self.sha)
+        self.legacy_bundle(candidate)
         old = self.p["run"].read_bytes()
         next_run = ops.candidate_run(self.p, candidate, old)
         self.p["candidate_run"].write_bytes(next_run)
