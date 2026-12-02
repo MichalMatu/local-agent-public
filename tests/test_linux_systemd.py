@@ -131,6 +131,7 @@ class LinuxSystemdTests(unittest.TestCase):
             payload = {
                 "version": 1, "enabled": True, "host_id": "pi-zero2w",
                 "identity_file": str(identity), "control_checkout": str(control),
+            "repository": "customer/local-agent-inbox",
             }
             with mock.patch("local_agent.daemon.service.STATE_DIR", state):
                 with self.assertRaises(ValueError):

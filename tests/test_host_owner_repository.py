@@ -99,6 +99,7 @@ class OwnerRepositoryTests(unittest.TestCase):
                 "version": 1, "enabled": True, "host_id": identity.host_id,
                 "identity_file": str(identity_file),
                 "control_checkout": str(directory / "control"),
+                "repository": "owner/private-agent",
                 "host_intake": {"enabled": True, "authorization": "github_writers"},
             }))
             config.chmod(0o600)

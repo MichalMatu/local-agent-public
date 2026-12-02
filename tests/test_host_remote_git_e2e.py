@@ -86,6 +86,7 @@ class HostRemoteRealGitEndToEndTests(unittest.TestCase):
         self._private_json("supervisor-control.json", {
             "version": 1, "enabled": True, "host_id": self.identity.host_id,
             "identity_file": str(identity), "control_checkout": str(self.checkout),
+            "repository": "customer/local-agent-inbox",
         })
         self._private_json("host-task-intake.json", {
             "version": 1, "enabled": True, "host_id": self.identity.host_id,

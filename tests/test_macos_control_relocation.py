@@ -33,7 +33,7 @@ class HostControlRelocationTests(unittest.TestCase):
         self.git("add", "durable-result.json")
         self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
                  "commit", "--quiet", "-m", "Preserve result history")
-        self.git("remote", "add", "origin", "https://github.com/example-owner/local-agent.git")
+        self.git("remote", "add", "origin", "https://github.com/customer/local-agent-inbox.git")
         self.head = self.git("rev-parse", "HEAD")
         self.identity = self.state / "host-identity.json"
         identity = HostIdentity("fixture-mac", "b0e94f93-478f-4fc6-abed-159d3702362f")
@@ -43,7 +43,7 @@ class HostControlRelocationTests(unittest.TestCase):
         self.original = (json.dumps({
             "version": 1, "enabled": True, "host_id": identity.host_id,
             "identity_file": str(self.identity), "control_checkout": str(self.old),
-            "repository": "example-owner/local-agent",
+            "repository": "customer/local-agent-inbox",
             "host_intake": {"enabled": True, "authorization": "github_writers"},
         }, indent=3) + "\n").encode()
         self.config.write_bytes(self.original)
