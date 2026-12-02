@@ -152,7 +152,11 @@ class HostAdmissionTests(unittest.TestCase):
         execute.assert_not_called()
 
     def test_serial_worker_rejects_before_claim_and_execution(self):
+        state = self.repo.control.parent / "state"
+        quarantine = state / "repositories" / self.repo.repository_id / "corrupt-claims"
         with mock.patch.object(serial_worker, "bind_repository"), \
+             mock.patch.object(serial_worker.agentd, "STATE_DIR", state), \
+             mock.patch.object(serial_worker.agentd, "CORRUPT_CLAIMS_DIR", quarantine), \
              mock.patch.object(serial_worker, "validate_repository_checkouts"), \
              mock.patch.object(serial_worker, "sync_control_quietly"), \
              mock.patch.object(serial_worker.agent_operator, "is_disabled", return_value=False), \

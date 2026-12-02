@@ -21,6 +21,7 @@ FILES = (
     '__init__.py', 'agent.py', 'config.py', 'execution_recovery.py',
     'git_transport.py', 'resources.py',
     'foundation/__init__.py', 'foundation/core.py', 'foundation/process.py',
+    'foundation/state_io.py', 'foundation/buffers.py',
     'runtime/__init__.py', 'runtime/core.py', 'runtime/executor.py',
     'runtime/output.py', 'runtime/progress.py', 'runtime/task_contract.py',
     'runtime/telemetry.py', 'repository/__init__.py', 'repository/binding.py',

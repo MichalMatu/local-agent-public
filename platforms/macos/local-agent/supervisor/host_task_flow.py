@@ -20,6 +20,7 @@ from local_agent.supervisor.host_private_producer import (
 )
 from local_agent.supervisor.host_remote_client import (
     publish_staged_host_command, read_host_command_result, stage_host_command,
+    validate_retired_result,
 )
 from local_agent.supervisor.host_tasks import (
     MAX_LOCAL_REQUEST_BYTES, _TASK_ID_RE, validate_local_host_task,
@@ -40,6 +41,11 @@ def submit_host_command(profile: Path, task: dict[str, Any]) -> dict[str, Any]:
     validate_task(normalized, allow_local_codex=True)
     remote_sha, synced = _fresh_private_head(Path(profile), source)
     checkout = source.checkout
+    task_id = task["id"]
+    if _git(checkout, "ls-tree", remote_sha, "--",
+            f"{source.namespace}/tasks/{task_id}.json",
+            f"{source.namespace}/task-results/{task_id}.json").strip():
+        raise ValueError("host task ID already exists in current snapshot")
     # Existing low-level methods are the only writer and publisher.
     staged = stage_host_command(
         task, host_id=source.host_id, installation_id=source.installation_id,
@@ -87,9 +93,27 @@ def current_host_command_result(profile: Path, task_id: str) -> dict[str, Any]:
     sha, _ = _fresh_private_head(Path(profile), source)
     identity = HostIdentity(source.host_id, source.installation_id)
     task_path = PurePosixPath(f"{source.namespace}/tasks/{task_id}.json")
-    task = _json_object(_blob_from_snapshot(
-        source.checkout, sha, task_path, limit=MAX_LOCAL_REQUEST_BYTES,
-    ))
+    try:
+        raw_task = _blob_from_snapshot(source.checkout, sha, task_path, limit=MAX_LOCAL_REQUEST_BYTES)
+    except ValueError:
+        # Only an absent request with a verified compact completion permits
+        # status readback without the original task bytes. Never hide a corrupt
+        # or unsafe existing task, or misclassify missing evidence as pending.
+        if _git(source.checkout, "ls-tree", sha, "--", task_path.as_posix()).strip():
+            raise
+        result_path = PurePosixPath(f"{source.namespace}/task-results/{task_id}.json")
+        retired = _json_object(_blob_from_snapshot(
+            source.checkout, sha, result_path, limit=4096,
+        ))
+        validate_retired_result(retired, source, task_id)
+        result = read_host_command_result(
+            source, task_id=task_id, expected_control_sha=sha,
+            expected_task_digest=retired["task_digest"],
+        )
+        if result.get("status") != "verified_retired_snapshot":
+            raise ValueError("missing task without compact completion")
+        return {**result, "original_request_available": False}
+    task = _json_object(raw_task)
     validate_local_host_task(task, identity)
     if task.get("id") != task_id:
         raise ValueError("published host task ID mismatch")

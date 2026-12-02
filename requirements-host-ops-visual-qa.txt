@@ -1,0 +1,3 @@
+# Optional visual regression comparison on top of the absorbed browser extra.
+-r requirements-host-ops-browser.txt
+Pillow>=11.3,<13

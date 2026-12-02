@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import os
+import queue
+import secrets
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -15,8 +18,10 @@ from local_agent.foundation.process import (
     ExecutionLeaseBusy,
     acquire_execution_leases,
     defer_termination,
+    post_exit_output_drain_deadline,
     process_group_for,
     process_shutdown_requested,
+    run_argv_bounded,
     spawn_shell,
     termination_critical_section,
     terminate_active_processes,
@@ -267,6 +272,125 @@ class ExecutionLeaseTests(unittest.TestCase):
                 if proc.stdout is not None:
                     proc.stdout.close()
                 unregister_process(proc)
+
+
+class PostExitOutputDrainTests(unittest.TestCase):
+    def test_post_exit_deadline_allows_full_grace_even_at_command_timeout(self) -> None:
+        self.assertEqual(post_exit_output_drain_deadline(exited_at=12.0), 14.0)
+        # The direct child has already finished: a near-deadline exit must
+        # still be allowed to flush queued output and an EOF marker.
+        self.assertEqual(post_exit_output_drain_deadline(exited_at=12.99), 14.99)
+
+    def _run_with_mocked_pipe(self, items: list[str | None] | None) -> tuple[dict[str, object], mock.Mock]:
+        proc = mock.Mock(spec=subprocess.Popen)
+        proc.pid = 12345
+        proc.returncode = 0
+        proc.poll.return_value = 0
+        pump = mock.Mock()
+        if items is None:
+            # Detached descendant holds stdout open after the direct child exits.
+            pump.queue.get.side_effect = queue.Empty
+        else:
+            pump.queue.get.side_effect = items
+        log = mock.Mock()
+        with (
+            mock.patch.object(agent_process, "spawn_argv", return_value=proc),
+            mock.patch.object(agent_process, "start_input_writer", return_value=None),
+            mock.patch.object(agent_process, "start_output_pump", return_value=pump),
+            mock.patch.object(
+                agent_process, "terminate_remaining_process_group", return_value=False,
+            ) as terminate_group,
+            mock.patch.object(agent_process, "POST_EXIT_OUTPUT_DRAIN_SECONDS", 0.02),
+        ):
+            result = run_argv_bounded(
+                ["fixture"], cwd=Path.cwd(), env={}, timeout=5.0,
+                output_limit=100, log=log,
+            )
+        terminate_group.assert_called_once()
+        pump.stop.assert_called_once()
+        return result, log
+
+    def test_detached_pipe_without_eof_fails_boundedly_without_guessing_pid(self) -> None:
+        started = time.monotonic()
+        result, log = self._run_with_mocked_pipe(None)
+        self.assertLess(time.monotonic() - started, 1.0)
+        self.assertEqual(result["exit_code"], 126)
+        self.assertTrue(result["background_process_leak"])
+        self.assertTrue(result["post_exit_output_incomplete"])
+        self.assertEqual(result["direct_exit_code"], 0)
+        self.assertEqual(result["failure_reason"], "background_process_leak")
+        self.assertTrue(any(
+            "stdout EOF not observed" in str(call)
+            for call in log.call_args_list
+        ))
+
+    def test_drained_output_does_not_report_leak(self) -> None:
+        result, log = self._run_with_mocked_pipe(["done\\n", None])
+        self.assertEqual(result["exit_code"], 0)
+        self.assertEqual(result["output"], "done\\n")
+        self.assertNotIn("background_process_leak", result)
+        self.assertFalse(any(
+            "stdout EOF not observed" in str(call)
+            for call in log.call_args_list
+        ))
+
+    def test_real_detached_descendant_does_not_stall_command_completion(self) -> None:
+        # Disposable descendant: it has its own session and deliberately
+        # keeps the direct child's output pipe alive after the child exits.
+        with tempfile.TemporaryDirectory() as tmp:
+            pid_file = Path(tmp) / "detached.pid"
+            token = secrets.token_hex(12)
+            script = (
+                "import pathlib, subprocess, sys; "
+                "child = subprocess.Popen("
+                "[sys.executable, '-c', 'import time; time.sleep(10)', sys.argv[2]], "
+                "stdin=subprocess.DEVNULL, stdout=sys.stdout, "
+                "stderr=sys.stderr, start_new_session=True); "
+                "pathlib.Path(sys.argv[1]).write_text(str(child.pid)); "
+                "print('spawned', flush=True)"
+            )
+            env = dict(os.environ)
+            for key in (
+                agent_process.LEASE_FDS_ENV,
+                agent_process.LEASE_KEYS_DIGEST_ENV,
+                agent_process.RESOURCE_LEASE_FDS_ENV,
+                agent_process.LEASE_OWNER_PROOF_ENV,
+            ):
+                env.pop(key, None)
+            started = time.monotonic()
+            try:
+                result = run_argv_bounded(
+                    [sys.executable, "-c", script, str(pid_file), token],
+                    cwd=Path(tmp), env=env, timeout=8.0,
+                    output_limit=256, log=lambda _message: None,
+                )
+                self.assertLess(time.monotonic() - started, 7.0)
+                self.assertEqual(result["exit_code"], 126)
+                self.assertTrue(result.get("background_process_leak"))
+                self.assertIn("spawned", str(result["output"]))
+            finally:
+                if pid_file.exists():
+                    pid = int(pid_file.read_text(encoding="utf-8"))
+                    # A PID can be recycled. Never signal without evidence
+                    # that this is still our disposable fixture command.
+                    try:
+                        identity = subprocess.run(
+                            ["ps", "-ww", "-p", str(pid), "-o", "command="],
+                            text=True, capture_output=True, timeout=3, check=False,
+                        )
+                    except (OSError, subprocess.TimeoutExpired):
+                        identity = None
+                    if (
+                        identity is not None
+                        and identity.returncode == 0
+                        and token in identity.stdout
+                    ):
+                        try:
+                            os.kill(pid, signal.SIGTERM)
+                        except ProcessLookupError:
+                            pass
+                    # If identity is unavailable, fail closed: the fixture
+                    # has an independent ten-second lifetime limit.
 
 
 if __name__ == "__main__":

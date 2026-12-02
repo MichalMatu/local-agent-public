@@ -9,6 +9,7 @@ from typing import Any, Callable
 
 from local_agent.foundation.process import (
     BoundedTextBuffer,
+    post_exit_output_drain_deadline,
     spawn_shell,
     start_output_pump,
     terminate_remaining_process_group,
@@ -206,6 +207,8 @@ class RuntimeExecutor:
         memory_limited = False
         background_process_leak = False
         direct_process_finished = False
+        output_drain_incomplete = False
+        output_drain_deadline: float | None = None
         command_failure_reason: str | None = None
         current_rss_mb: float | None = None
         peak_rss_mb: float | None = None
@@ -309,6 +312,7 @@ class RuntimeExecutor:
                         self._last_failure_reason = (
                             "verification_timeout" if phase == "verification" else "command_timeout"
                         )
+                        command_failure_reason = self._last_failure_reason
                         self.core.log(f"TIMEOUT after {timeout}s: {command_descriptor}")
                         self.core.kill_process_group(proc)
                     elif (
@@ -322,6 +326,7 @@ class RuntimeExecutor:
                             if phase == "verification"
                             else "command_idle_timeout"
                         )
+                        command_failure_reason = self._last_failure_reason
                         self.core.log(
                             f"IDLE TIMEOUT after {self._idle_timeout}s: {command_descriptor}"
                         )
@@ -333,7 +338,12 @@ class RuntimeExecutor:
                         proc,
                         self.core.log,
                     )
-                    if background_process_leak:
+                    output_drain_deadline = post_exit_output_drain_deadline(
+                        exited_at=time.monotonic(),
+                    )
+                    if background_process_leak and not (
+                        timed_out or idle_timed_out or memory_limited
+                    ):
                         command_failure_reason = (
                             "verification_background_process_leak"
                             if phase == "verification"
@@ -466,6 +476,25 @@ class RuntimeExecutor:
 
                 if direct_process_finished and reader_done:
                     break
+                if (
+                    direct_process_finished
+                    and not reader_done
+                    and output_drain_deadline is not None
+                    and time.monotonic() >= output_drain_deadline
+                ):
+                    background_process_leak = True
+                    output_drain_incomplete = True
+                    if not (timed_out or idle_timed_out or memory_limited):
+                        command_failure_reason = (
+                            "verification_background_process_leak"
+                            if phase == "verification"
+                            else "command_background_process_leak"
+                        )
+                        self._last_failure_reason = command_failure_reason
+                    self.core.log(
+                        "stdout EOF not observed within post-exit drain grace"
+                    )
+                    break
         finally:
             if proc.poll() is None:
                 self.core.kill_process_group(proc)
@@ -518,6 +547,10 @@ class RuntimeExecutor:
         }
         if current_rss_mb is not None:
             result["current_rss_mb"] = current_rss_mb
+        if background_process_leak:
+            result["direct_exit_code"] = proc.returncode
+        if output_drain_incomplete:
+            result["post_exit_output_incomplete"] = True
         if command_failure_reason is not None:
             result["failure_reason"] = command_failure_reason
         self.core.log(f"exec finished exit={exit_code} elapsed={elapsed:.1f}s: {command_descriptor}")
@@ -538,6 +571,10 @@ class RuntimeExecutor:
         }
         if peak_rss_mb is not None:
             finished_event["peak_rss_mb"] = peak_rss_mb
+        if background_process_leak:
+            finished_event["direct_exit_code"] = proc.returncode
+        if output_drain_incomplete:
+            finished_event["post_exit_output_incomplete"] = True
         if command_failure_reason is not None:
             finished_event["failure_reason"] = command_failure_reason
         self._emit(finished_event)

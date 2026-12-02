@@ -213,9 +213,9 @@ class HostRemoteSnapshotTests(unittest.TestCase):
         real_git = intake._git
         probes = 0
 
-        def advance_remote(checkout, *args):
+        def advance_remote(checkout, *args, **kwargs):
             nonlocal probes
-            value = real_git(checkout, *args)
+            value = real_git(checkout, *args, **kwargs)
             if args[0] == "ls-remote":
                 probes += 1
                 if probes == 2:
@@ -225,6 +225,8 @@ class HostRemoteSnapshotTests(unittest.TestCase):
         with mock.patch.object(intake, "_git", side_effect=advance_remote):
             with self.assertRaises(HostControlSnapshotChanged):
                 self.preview(grants=(), authorization="github_writers")
+        self.assertEqual(probes, 2)
+        self.assertFalse((self.root / "host-tasks").exists())
 
     def test_no_enrollment_or_grant_must_fail_closed(self) -> None:
         for kwargs in [

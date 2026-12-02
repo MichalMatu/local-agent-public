@@ -137,14 +137,58 @@ class RemoteHostSupervisorTests(unittest.TestCase):
                 mock.patch.object(orchestrator.time, "monotonic", return_value=100.0),
                 mock.patch.object(orchestrator, "log"),
             ):
+                schedules = {key: schedule}
                 orchestrator.reap_workers(
-                    {key: orchestrator.RunningWorker(key, proc, 99.0)}, {key: schedule},
+                    {key: orchestrator.RunningWorker(key, proc, 99.0)}, schedules,
                 )
+            self.assertEqual(key in schedules, not key.startswith("@host:"))
             self.assertEqual(schedule.consecutive_failures, 0)
             self.assertEqual(schedule.retry_not_before, 0)
             self.assertEqual(schedule.last_activity_at, 100)
             self.assertEqual(schedule.resource_deferrals, 0)
             self.assertIsNone(schedule.last_deferral_log_at)
+
+    def test_completed_host_history_does_not_accumulate_or_drop_unresolved_state(self) -> None:
+        from local_agent.supervisor import host_remote_worker, scheduling
+
+        outcomes = {
+            "@host:active": None,
+            "@host:control": host_remote_worker.HOST_WORKER_CONTROL_DEFERRED,
+            "@host:resource": host_remote_worker.HOST_WORKER_RESOURCE_DEFERRED,
+            "@host:failed": 2,
+            "@host:idle": orchestrator.serial_worker.WORKER_IDLE,
+            "project": orchestrator.serial_worker.WORKER_PROCESSED,
+        }
+        schedules = {key: scheduling.RepositorySchedule() for key in outcomes}
+        schedules["@host:unobserved"] = scheduling.RepositorySchedule(
+            consecutive_failures=3, retry_not_before=300,
+        )
+        unresolved = schedules["@host:unobserved"]
+        running = {
+            key: orchestrator.RunningWorker(key, SimpleNamespace(poll=lambda code=code: code), 99.0)
+            for key, code in outcomes.items()
+        }
+        with (
+            mock.patch.object(orchestrator, "unregister_process"),
+            mock.patch.object(orchestrator.time, "monotonic", return_value=100.0),
+            mock.patch.object(orchestrator, "log"),
+        ):
+            orchestrator.reap_workers(running, schedules)
+            for index in range(5000):
+                key = f"@host:published-{index}"
+                proc = SimpleNamespace(poll=lambda: host_remote_worker.HOST_WORKER_PUBLISHED)
+                running[key] = orchestrator.RunningWorker(key, proc, 99.0)
+                schedules[key] = scheduling.RepositorySchedule(resource_deferrals=2)
+                completed = orchestrator.reap_workers(running, schedules)
+                self.assertEqual(completed, {key: host_remote_worker.HOST_WORKER_PUBLISHED})
+        self.assertEqual(set(running), {"@host:active"})
+        self.assertEqual(set(schedules), set(outcomes) | {"@host:unobserved"})
+        self.assertIs(schedules["@host:unobserved"], unresolved)
+        self.assertEqual(unresolved.retry_not_before, 300)
+        self.assertEqual(schedules["@host:control"].retry_not_before, 102)
+        self.assertEqual(schedules["@host:resource"].retry_not_before, 102)
+        self.assertEqual(schedules["@host:failed"].consecutive_failures, 1)
+        self.assertEqual(schedules["project"].last_activity_at, 100)
 
     def test_zero_project_supervisor_can_schedule_opted_in_host_task(self) -> None:
         args = argparse.Namespace(registry=Path("/unused-registry"), max_workers=1, once=True)
@@ -179,6 +223,62 @@ class RemoteHostSupervisorTests(unittest.TestCase):
         ):
             self.assertEqual(orchestrator.main(), 0)
         self.assertEqual(calls, ["command-one"])
+
+    def test_full_pool_skips_host_scan_and_reaps_before_next_intake(self) -> None:
+        args = argparse.Namespace(registry=None, max_workers=1, once=True)
+        events: list[str] = []
+        turns = 0
+
+        def reap(running, _schedules):
+            nonlocal turns
+            turns += 1
+            if turns > 2:
+                raise SystemExit("unexpected scheduler cycle")
+            if turns == 1:
+                running["occupied"] = SimpleNamespace()
+            else:
+                running.clear()
+            return {}
+
+        def scan(*_args, **_kwargs):
+            events.append("scan")
+            self.assertEqual(turns, 2)
+            return ("command-one",)
+
+        with (
+            mock.patch.object(orchestrator, "parse_args", return_value=args),
+            mock.patch.object(orchestrator.scheduling, "resolve_max_workers", return_value=1),
+            mock.patch.object(orchestrator.agentd, "acquire_daemon_lock", return_value=object()),
+            mock.patch.object(orchestrator, "install_signal_handlers"),
+            mock.patch.object(orchestrator, "load_repository_registry", return_value=[]),
+            mock.patch.object(orchestrator.host_supervisor_control, "load_host_control_source",
+                              return_value=self.source),
+            mock.patch.object(orchestrator.host_supervisor_control, "selected_host_control_source",
+                              return_value=self.source),
+            mock.patch.object(orchestrator, "reap_workers", side_effect=reap),
+            mock.patch.object(orchestrator, "service_control", return_value=True),
+            mock.patch.object(orchestrator, "probe_control_request",
+                              return_value=orchestrator.ControlProbeResult.CLEAR),
+            mock.patch.object(orchestrator, "publish_local_supervisor_status"),
+            mock.patch.object(orchestrator, "quiesce_deferred_shutdown", return_value=False),
+            mock.patch.object(orchestrator.agent_operator, "is_disabled", return_value=False),
+            mock.patch.object(orchestrator.conversation_supervisor, "start_if_pending",
+                              return_value=None),
+            mock.patch.object(orchestrator.conversation_supervisor, "result_publish_pending",
+                              return_value=False),
+            mock.patch.object(orchestrator.scheduling, "local_log_maintenance_due",
+                              return_value=False),
+            mock.patch.object(orchestrator.host_remote_worker, "load_remote_intake_config",
+                              return_value=RemoteIntakeConfig(Path("/private/identity"))),
+            mock.patch.object(orchestrator.host_remote_worker, "pending_host_task_ids",
+                              side_effect=scan),
+            mock.patch.object(orchestrator, "start_host_task_worker",
+                              side_effect=lambda *a, **kw: events.append(a[1]) or True),
+            mock.patch.object(orchestrator.time, "sleep",
+                              side_effect=lambda _: events.append("sleep")),
+        ):
+            self.assertEqual(orchestrator.main(), 0)
+        self.assertEqual(events, ["sleep", "scan", "command-one"])
 
     def test_host_task_wins_next_shared_worker_slot_before_project_poll(self) -> None:
         """An already-waiting Host Ops task must not starve behind new projects."""

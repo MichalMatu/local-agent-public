@@ -9,22 +9,27 @@ import hashlib
 import json
 import os
 import queue
+import secrets
 import signal
 import subprocess
 import tempfile
 import threading
 import time
-from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, TextIO
 
+from local_agent.foundation.buffers import BoundedTextBuffer
+
 OUTPUT_QUEUE_CAPACITY = 256
 INHERITED_STOP_ENV = "LOCAL_AGENT_INHERITED_STOP_REQUEST"
 OUTPUT_READ_SIZE = 8192
+# The direct process may exit while a detached descendant retains stdout.
+POST_EXIT_OUTPUT_DRAIN_SECONDS = 2.0
 LEASE_FDS_ENV = "LOCAL_AGENT_LEASE_FDS"
 LEASE_KEYS_DIGEST_ENV = "LOCAL_AGENT_LEASE_KEYS_DIGEST"
 RESOURCE_LEASE_FDS_ENV = "LOCAL_AGENT_RESOURCE_LEASE_FDS"
+LEASE_OWNER_PROOF_ENV = "LOCAL_AGENT_LEASE_OWNER_PROOF"
 
 _process_lock = threading.RLock()
 _active_processes: dict[int, subprocess.Popen[Any]] = {}
@@ -55,6 +60,7 @@ class ExecutionLeaseSet:
     keys: tuple[str, ...]
     paths: tuple[Path, ...]
     handles: tuple[TextIO, ...]
+    owner_proof: str
 
     @property
     def fds(self) -> tuple[int, ...]:
@@ -64,6 +70,7 @@ class ExecutionLeaseSet:
         return {
             LEASE_FDS_ENV: ",".join(str(fd) for fd in self.fds),
             LEASE_KEYS_DIGEST_ENV: lease_keys_digest(self.keys),
+            LEASE_OWNER_PROOF_ENV: self.owner_proof,
         }
 
     def close(self) -> None:
@@ -86,6 +93,7 @@ def acquire_execution_leases(
     lock_dir.mkdir(parents=True, exist_ok=True)
     handles: list[TextIO] = []
     paths: list[Path] = []
+    owner_proof = secrets.token_hex(16)
     try:
         for key in ordered_keys:
             path = execution_lease_path(lock_dir, key)
@@ -101,7 +109,7 @@ def acquire_execution_leases(
             handle.truncate()
             handle.write(
                 json.dumps(
-                    {"pid": os.getpid(), "key": key},
+                    {"pid": os.getpid(), "key": key, "owner_proof": owner_proof},
                     ensure_ascii=True,
                     separators=(",", ":"),
                 )
@@ -114,6 +122,7 @@ def acquire_execution_leases(
             keys=ordered_keys,
             paths=tuple(paths),
             handles=tuple(handles),
+            owner_proof=owner_proof,
         )
     except Exception:
         for handle in reversed(handles):
@@ -293,52 +302,6 @@ def atomic_write_text(path: Path, text: str) -> None:
         temp.unlink(missing_ok=True)
         raise
     fsync_directory(path.parent)
-
-
-class BoundedTextBuffer:
-    """Retain only the newest text up to a strict character limit."""
-
-    def __init__(self, limit: int) -> None:
-        if limit < 1:
-            raise ValueError("buffer limit must be positive")
-        self.limit = limit
-        self._chunks: deque[str] = deque()
-        self._chars = 0
-        self._total_chars = 0
-
-    def append(self, text: str) -> None:
-        if not text:
-            return
-        self._total_chars += len(text)
-        if len(text) >= self.limit:
-            self._chunks.clear()
-            self._chunks.append(text[-self.limit :])
-            self._chars = self.limit
-            return
-
-        self._chunks.append(text)
-        self._chars += len(text)
-        overflow = self._chars - self.limit
-        while overflow > 0 and self._chunks:
-            first = self._chunks[0]
-            if len(first) <= overflow:
-                self._chunks.popleft()
-                self._chars -= len(first)
-                overflow = self._chars - self.limit
-                continue
-            self._chunks[0] = first[overflow:]
-            self._chars -= overflow
-            overflow = 0
-
-    def text(self) -> str:
-        return "".join(self._chunks)
-
-    def __len__(self) -> int:
-        return self._chars
-
-    @property
-    def truncated(self) -> bool:
-        return self._total_chars > self.limit
 
 
 @dataclass
@@ -642,6 +605,16 @@ def terminate_active_processes(
     return len(groups)
 
 
+def post_exit_output_drain_deadline(*, exited_at: float) -> float:
+    """Allow a short, bounded stdout-drain grace after direct-child exit.
+
+    A command can exit just before its execution timeout while its valid
+    output remains queued. Keep the full drain grace after exit, instead of
+    misclassifying that normal output as a detached descendant.
+    """
+    return exited_at + POST_EXIT_OUTPUT_DRAIN_SECONDS
+
+
 def terminate_remaining_process_group(
     proc: subprocess.Popen[str],
     log: Callable[[str], None],
@@ -675,6 +648,8 @@ def run_argv_bounded(
     timed_out = False
     background_process_leak = False
     direct_process_finished = False
+    output_drain_incomplete = False
+    output_drain_deadline: float | None = None
 
     try:
         while True:
@@ -686,6 +661,9 @@ def run_argv_bounded(
             if proc.poll() is not None and not direct_process_finished:
                 direct_process_finished = True
                 background_process_leak = terminate_remaining_process_group(proc, log)
+                output_drain_deadline = post_exit_output_drain_deadline(
+                    exited_at=time.monotonic(),
+                )
 
             try:
                 item = pump.queue.get(timeout=0.05 if direct_process_finished else 0.25)
@@ -697,6 +675,19 @@ def run_argv_bounded(
                 pass
 
             if direct_process_finished and reader_done:
+                break
+            if (
+                direct_process_finished
+                and not reader_done
+                and output_drain_deadline is not None
+                and time.monotonic() >= output_drain_deadline
+            ):
+                # The original process has exited, but another process may
+                # retain its output descriptor outside the original PGID.
+                # Do not guess its PID or signal an unrelated background service.
+                background_process_leak = True
+                output_drain_incomplete = True
+                log("stdout EOF not observed within post-exit drain grace")
                 break
     finally:
         if proc.poll() is None:
@@ -722,5 +713,11 @@ def run_argv_bounded(
         result["output_truncated"] = True
     if background_process_leak:
         result["background_process_leak"] = True
-        result["failure_reason"] = "background_process_leak"
+        result["direct_exit_code"] = proc.returncode
+        if not timed_out:
+            result["failure_reason"] = "background_process_leak"
+    if timed_out:
+        result["failure_reason"] = "command_timeout"
+    if output_drain_incomplete:
+        result["post_exit_output_incomplete"] = True
     return result

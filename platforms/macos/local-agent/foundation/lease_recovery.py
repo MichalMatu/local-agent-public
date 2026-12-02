@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import ctypes
 import fcntl
+import json
 import os
+import re
 import shutil
 import signal
+import sys
 import time
 from collections.abc import Callable, Iterable
 from pathlib import Path
@@ -13,6 +17,7 @@ from pathlib import Path
 from local_agent.foundation.process import (
     LEASE_FDS_ENV,
     LEASE_KEYS_DIGEST_ENV,
+    LEASE_OWNER_PROOF_ENV,
     RESOURCE_LEASE_FDS_ENV,
     execution_lease_path,
     run_argv_bounded,
@@ -22,9 +27,13 @@ from local_agent.repository.context import RepositoryContext, repository_lease_k
 DEFAULT_TERMINATION_GRACE_SECONDS = 1.0
 HOLDER_SCAN_TIMEOUT_SECONDS = 3.0
 HOLDER_SCAN_OUTPUT_LIMIT = 16384
+DARWIN_PROCARGS_LIMIT_BYTES = 1024 * 1024
+OWNER_PROOF_RE = re.compile(r"^[0-9a-f]{32}$")
+MAX_DARWIN_CANDIDATES_PER_PATH = 64
 # Darwin's fileglob flag historically named FHASLOCK and now FWASLOCKED.
-# It marks the fileglob that acquired an advisory lock; descriptors inherited
-# through fork/exec share that fileglob while an unrelated open() does not.
+# This bit is historical: macOS may keep it set after flock(LOCK_UN).
+# It is only a candidate filter. Signal eligibility requires a matching
+# per-turn proof from the current lease file and the candidate's process env.
 DARWIN_FHASLOCK = 0x00004000
 
 
@@ -112,40 +121,136 @@ def _proc_holder_pids(paths: tuple[Path, ...]) -> set[int]:
     return holders
 
 
+def _lease_owner_proof(path: Path) -> str | None:
+    """Read a bounded durable proof; legacy/unknown lock owners fail closed."""
+    try:
+        if path.stat().st_size > 1024:
+            return None
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    proof = payload.get("owner_proof")
+    return proof if isinstance(proof, str) and OWNER_PROOF_RE.fullmatch(proof) else None
+
+
+def _darwin_procargs_contains_owner_proof(data: bytes, proof: str) -> bool:
+    """Check only Darwin KERN_PROCARGS2's environment, never executable argv.
+
+    The kernel layout is: native int argc, NUL-terminated executable path,
+    optional NUL padding, exactly argc NUL-terminated arguments, optional
+    padding, then NUL-terminated environment assignments. Searching the
+    complete byte buffer can mistake an argument for an ownership proof.
+    Malformed or truncated snapshots fail closed.
+    """
+    if not 6 <= len(data) <= DARWIN_PROCARGS_LIMIT_BYTES:
+        return False
+    argc = int.from_bytes(data[:4], byteorder=sys.byteorder, signed=True)
+    if not 1 <= argc <= 4096:
+        return False
+
+    cursor = 4
+    path_end = data.find(b"\x00", cursor)
+    if path_end <= cursor:
+        return False
+    cursor = path_end + 1
+    while cursor < len(data) and data[cursor] == 0:
+        cursor += 1
+
+    for _ in range(argc):
+        if cursor >= len(data):
+            return False
+        arg_end = data.find(b"\x00", cursor)
+        if arg_end < 0:
+            return False
+        cursor = arg_end + 1
+
+    while cursor < len(data) and data[cursor] == 0:
+        cursor += 1
+
+    marker = (LEASE_OWNER_PROOF_ENV + "=" + proof).encode("ascii")
+    while cursor < len(data):
+        env_end = data.find(b"\x00", cursor)
+        if env_end < 0 or env_end == cursor:
+            return False
+        if data[cursor:env_end] == marker:
+            return True
+        cursor = env_end + 1
+    return False
+
+
+def _darwin_process_has_owner_proof(pid: int, proof: str) -> bool:
+    """Read a bounded Darwin kernel process-argument snapshot, fail closed.
+
+    Mac ps -eww may present an unrelated/incomplete environment; use the
+    kernel KERN_PROCARGS2 snapshot instead. Only same-user readable PIDs pass.
+    Never print or persist this snapshot: it may contain private environment.
+    """
+    # Darwin: CTL_KERN=1, KERN_PROCARGS2=49.
+    mib = (ctypes.c_int * 3)(1, 49, pid)
+    try:
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        libc.sysctl.argtypes = [
+            ctypes.POINTER(ctypes.c_int), ctypes.c_uint, ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p, ctypes.c_size_t,
+        ]
+        libc.sysctl.restype = ctypes.c_int
+        size = ctypes.c_size_t(0)
+        if libc.sysctl(mib, 3, None, ctypes.byref(size), None, 0) != 0:
+            return False
+        if not 4 < size.value <= DARWIN_PROCARGS_LIMIT_BYTES:
+            return False
+        buf = ctypes.create_string_buffer(size.value)
+        if libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) != 0:
+            return False
+        if not 4 < size.value <= len(buf):
+            return False
+        return _darwin_procargs_contains_owner_proof(buf.raw[:size.value], proof)
+    except (OSError, AttributeError, ValueError):
+        return False
+
+
 def _lsof_holder_pids(
     paths: tuple[Path, ...],
     *,
     log: Callable[[str], None],
 ) -> set[int]:
-    """Resolve Darwin holders using both fileglob and current-lock evidence.
+    """Select Mac orphan candidates only with the exact current owner proof.
 
-    macOS `lsof` may report the vnode's lock status for another process that has
-    merely opened the same path. Requiring the per-fileglob FHASLOCK/FWASLOCKED
-    bit as well prevents such observers from becoming recovery victims. An
-    inherited daemon shares the original locked fileglob, so it keeps the bit.
+    Darwin lsof's lock field can be blank even while flock is held, and
+    FWASLOCKED may persist after unlock. Neither is sufficient to authorize
+    termination. An absent/old owner proof leaves recovery safely unresolved.
     """
     executable = shutil.which("lsof")
     if executable is None:
         raise RuntimeError("cannot inspect orphaned lease holders: lsof is unavailable")
 
     env = os.environ.copy()
-    for name in (LEASE_FDS_ENV, LEASE_KEYS_DIGEST_ENV, RESOURCE_LEASE_FDS_ENV):
+    for name in (
+        LEASE_FDS_ENV, LEASE_KEYS_DIGEST_ENV, RESOURCE_LEASE_FDS_ENV,
+        LEASE_OWNER_PROOF_ENV,
+    ):
         env.pop(name, None)
 
     holders: set[int] = set()
     for path in paths:
         if not path.exists():
             continue
+        # Historical lsof flags on a free file must never trigger recovery.
+        if not repository_leases_busy((path,)):
+            continue
+        proof = _lease_owner_proof(path)
+        if proof is None:
+            # Historical metadata cannot establish process ownership.
+            continue
         result = run_argv_bounded(
             [executable, "-n", "+fG", "-FpfGl", "--", str(path)],
-            cwd=path.parent,
-            env=env,
-            timeout=HOLDER_SCAN_TIMEOUT_SECONDS,
-            output_limit=HOLDER_SCAN_OUTPUT_LIMIT,
-            log=log,
+            cwd=path.parent, env=env, timeout=HOLDER_SCAN_TIMEOUT_SECONDS,
+            output_limit=HOLDER_SCAN_OUTPUT_LIMIT, log=log,
         )
         exit_code = int(result.get("exit_code", 1))
-        if exit_code not in (0, 1):
+        if exit_code not in (0, 1) or result.get("output_truncated"):
             raise RuntimeError(
                 f"lease-holder inspection failed path={path} exit={exit_code}"
             )
@@ -153,37 +258,45 @@ def _lsof_holder_pids(
         current_pid: int | None = None
         in_file = False
         fileglob_has_lock = False
-        current_lock = False
+        candidates: set[int] = set()
         for line in str(result.get("output", "")).splitlines():
             if line.startswith("p") and line[1:].isdigit():
+                if fileglob_has_lock and current_pid is not None:
+                    candidates.add(current_pid)
                 current_pid = int(line[1:])
                 in_file = False
                 fileglob_has_lock = False
-                current_lock = False
                 continue
             if line.startswith("f"):
+                if fileglob_has_lock and current_pid is not None:
+                    candidates.add(current_pid)
                 in_file = True
                 fileglob_has_lock = False
-                current_lock = False
                 continue
             if not in_file or current_pid is None:
                 continue
             if line.startswith("G"):
                 try:
-                    # Darwin lsof emits fileglob and descriptor flag masks as
-                    # `G0x<fileglob>;0x<descriptor>`. Only the first mask carries
-                    # FHASLOCK/FWASLOCKED and follows the inherited fileglob.
                     flags = int(line[1:].split(";", 1)[0], 0)
                 except ValueError as exc:
                     raise RuntimeError(
                         f"invalid lsof file flags for lease-holder inspection: {line!r}"
                     ) from exc
                 fileglob_has_lock = bool(flags & DARWIN_FHASLOCK)
-            elif line.startswith("l"):
-                current_lock = bool(line[1:])
-
-            if fileglob_has_lock and current_lock:
-                holders.add(current_pid)
+        if fileglob_has_lock and current_pid is not None:
+            candidates.add(current_pid)
+        if len(candidates) > MAX_DARWIN_CANDIDATES_PER_PATH:
+            raise RuntimeError("too many Darwin lease candidates; refusing recovery")
+        # FWASLOCKED can remain set after LOCK_UN. If another process also
+        # has a flagged fileglob, the proof tells us only the original turn,
+        # not which process currently holds this kernel lock. Do not signal
+        # any process until the evidence is unambiguous.
+        if len(candidates) > 1:
+            raise RuntimeError("ambiguous Darwin lease holders; refusing recovery")
+        for pid in sorted(candidates):
+            if not _darwin_process_has_owner_proof(pid, proof):
+                raise RuntimeError("Darwin lease holder lacks current owner proof")
+            holders.add(pid)
     return holders
 
 

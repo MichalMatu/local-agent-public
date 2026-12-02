@@ -555,7 +555,7 @@ def _control_history(repository: RepositoryContext) -> dict[str, Any]:
     partial_clone = storage.git_bool(
         core,
         repository.control,
-        ["config", "--bool", "remote.origin.promisor"],
+        ["config", "--type=bool", "--default=false", "--get", "remote.origin.promisor"],
     )
     warning = bool(
         (commits is not None and commits > storage.CONTROL_HISTORY_WARNING_COMMITS)
@@ -563,7 +563,7 @@ def _control_history(repository: RepositoryContext) -> dict[str, Any]:
         or truncated
         or shallow is not True
         or sparse is not True
-        or partial_clone is not True
+        or partial_clone is not False
     )
     return {
         "repository_id": repository.repository_id,

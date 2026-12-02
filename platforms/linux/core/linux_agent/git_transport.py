@@ -1,11 +1,14 @@
 """Git v1 host task/result transport; the dedicated control clone is disposable."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
+import stat
 from pathlib import Path
 import subprocess
-from typing import Any
+from typing import Any, Iterator
 
 from linux_agent.foundation.process import atomic_write_text
 
@@ -23,6 +26,20 @@ def valid_task_id(value: str) -> bool:
 
 class GitError(RuntimeError):
     pass
+
+
+def _strict_object(raw: bytes) -> dict[str, Any]:
+    def pairs(items):
+        result = {}
+        for key, value in items:
+            if key in result:
+                raise ValueError("duplicate completion field")
+            result[key] = value
+        return result
+    value = json.loads(raw, object_pairs_hook=pairs)
+    if not isinstance(value, dict):
+        raise ValueError("invalid completion object")
+    return value
 
 
 class GitTransport:
@@ -75,8 +92,38 @@ class GitTransport:
         if self.git("remote", "get-url", "origin", cwd=self.checkout).strip() != self.remote:
             raise GitError("control origin mismatch")
 
+    def _reject_truncated_objects(self) -> None:
+        # Interrupted fetches can leave zero-byte loose objects and temporary
+        # packs. Do not launch another fetch/pack over a known-bad clone: the
+        # independent operator tool retains the old evidence and replaces it.
+        root = self.checkout / ".git" / "objects"
+        hex_chars = frozenset("0123456789abcdef")
+        try:
+            if not stat.S_ISDIR(root.lstat().st_mode):
+                raise GitError("unsafe local Git object directory")
+            with os.scandir(root) as prefixes:
+                for prefix in prefixes:
+                    if len(prefix.name) != 2 or not all(ch in hex_chars for ch in prefix.name):
+                        continue
+                    if not prefix.is_dir(follow_symlinks=False):
+                        raise GitError("unsafe local Git object directory")
+                    with os.scandir(prefix.path) as entries:
+                        for entry in entries:
+                            if len(entry.name) not in (38, 62) or not all(
+                                    ch in hex_chars for ch in entry.name):
+                                continue
+                            # One non-following stat per candidate, instead of
+                            # separate symlink, regular-file and size probes.
+                            info = entry.stat(follow_symlinks=False)
+                            if not stat.S_ISREG(info.st_mode) or info.st_size == 0:
+                                raise GitError(
+                                    "corrupt local Git object; independent operator repair required")
+        except OSError as exc:
+            raise GitError("cannot safely inspect local Git objects") from exc
+
     def refresh(self) -> None:
         self.initialize()
+        self._reject_truncated_objects()
         # The selected remote branch may be rewritten by an authorized
         # publisher. Refresh ONLY the disposable local remote-tracking ref;
         # never force-push or discard independent durable claims/results.
@@ -111,11 +158,11 @@ class GitTransport:
             return None
         return self._blob(f"{self.prefix}/tasks/{task_id}.json")
 
-    def task_candidates(self, *, skip_ids: set[str] | None = None) -> list[tuple[str, bytes]]:
+    def task_candidates(self, *, skip_ids: set[str] | None = None) -> Iterator[tuple[str, bytes]]:
+        """Read eligible payloads lazily in the existing deterministic task order."""
         root = self.prefix + "/tasks/"
         names = self.git("ls-tree", "-r", "--name-only", "origin/" + BRANCH,
                          "--", root, cwd=self.checkout)
-        found = []
         for name in sorted(names.splitlines()):
             if not name.startswith(root) or not name.endswith(".json"):
                 continue
@@ -128,8 +175,85 @@ class GitTransport:
                 continue
             raw = self.pending_task(task_id)
             if raw is not None:
-                found.append((task_id, raw))
-        return found
+                yield task_id, raw
+
+    def remote_result_objects(self) -> dict[str, tuple[str, str, str]]:
+        """One Git tree read for all prior result identities, no per-result forks.
+
+        Snapshot is already refreshed by the caller. Only exact installation
+        result paths are selected; callers still verify each durable spool
+        against its pre-effect claim. A mismatched object refuses publication.
+        """
+        root = f"{self.prefix}/task-results/"
+        listing = self.git("ls-tree", "-r", "-z", "origin/" + BRANCH,
+                           "--", root, cwd=self.checkout)
+        objects: dict[str, tuple[str, str, str]] = {}
+        for record in listing.split("\0"):
+            if not record:
+                continue
+            left, separator, name = record.partition("\t")
+            parts = left.split()
+            if not separator or len(parts) != 3:
+                raise GitError("invalid remote result tree record")
+            if not name.startswith(root) or not name.endswith(".json"):
+                continue
+            task_id = name[len(root):-5]
+            if not valid_task_id(task_id):
+                continue
+            if task_id in objects:
+                raise GitError("duplicate remote result identity")
+            mode, kind, oid = parts
+            objects[task_id] = mode, kind, oid
+        return objects
+
+    @staticmethod
+    def git_blob_oid(data: bytes, remote_oid: str) -> str:
+        """Compare exact Git blob identity without spawning Git for each spool.
+
+        Git repositories can use SHA-1 or SHA-256 object storage; the remote
+        object ID's length selects the repository's object format.
+        """
+        if len(remote_oid) == 40:
+            digest = hashlib.sha1()
+        elif len(remote_oid) == 64:
+            digest = hashlib.sha256()
+        else:
+            raise GitError("invalid remote result object id")
+        digest.update(b"blob " + str(len(data)).encode("ascii") + b"\0" + data)
+        return digest.hexdigest()
+
+    def matching_completion_oid(self, task_id: str, data: bytes, existing: bytes) -> str:
+        """Verify exact full bytes or an exact v2 retirement of those bytes.
+
+        A compact record is not permission to replace or republish the old
+        payload. It must bind the same host, task, terminal status and blob.
+        """
+        if existing == data:
+            return self.git_blob_oid(data, "0" * 40)
+        try:
+            if len(existing) > 4096:
+                raise ValueError("oversized compact completion")
+            compact = _strict_object(existing)
+            full = _strict_object(data)
+            fields = ("id", "status", "target_host_id", "target_installation_id", "task_digest")
+            oid = compact.get("result_oid")
+            if (set(compact) != {*fields, "version", "result_oid"}
+                    or type(compact["version"]) is not int or compact["version"] != 2
+                    or full.get("version") != 1
+                    or compact["id"] != task_id
+                    or compact["status"] not in ("done", "failed")
+                    or compact["target_host_id"] != self.host
+                    or compact["target_installation_id"] != self.installation
+                    or not isinstance(compact["task_digest"], str)
+                    or not re.fullmatch("[0-9a-f]{64}", compact["task_digest"])
+                    or any(compact[key] != full.get(key) for key in fields)
+                    or not isinstance(oid, str)
+                    or not re.fullmatch("(?:[0-9a-f]{40}|[0-9a-f]{64})", oid)
+                    or self.git_blob_oid(data, oid) != oid):
+                raise ValueError("compact completion does not match durable result")
+            return oid
+        except (ValueError, UnicodeError, TypeError) as exc:
+            raise GitError("immutable remote result conflict") from exc
 
     def remote_result(self, task_id: str) -> bytes | None:
         """Read a result from the already refreshed remote-tracking tree."""
@@ -145,9 +269,8 @@ class GitTransport:
             self.refresh()
             existing = self._blob(path)
             if existing is not None:
-                if existing == data:
-                    return
-                raise GitError("immutable remote result conflict")
+                self.matching_completion_oid(task_id, data, existing)
+                return
             # Safe to reset: clone is marked dedicated disposable Linux Agent transport,
             # and durable result is stored outside it before this method is called.
             self.git("reset", "--hard", "origin/" + BRANCH, cwd=self.checkout)
@@ -166,6 +289,8 @@ class GitTransport:
                 # An ambiguous push must be resolved by reading origin on retry.
                 continue
             self.refresh()
-            if self._blob(path) == data:
+            confirmed = self._blob(path)
+            if confirmed is not None:
+                self.matching_completion_oid(task_id, data, confirmed)
                 return
         raise GitError("result publication unconfirmed; durable spool retained")

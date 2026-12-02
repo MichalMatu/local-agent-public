@@ -196,6 +196,8 @@ class AgentDaemonSafetyTests(unittest.TestCase):
             "finished_at": "2026-08-24T00:00:00+00:00",
         }
         with mock.patch.object(
+            agentd, "macos_task_admission", return_value=nullcontext()
+        ), mock.patch.object(
             agentd.runtime, "process_task", return_value=dict(completed)
         ) as process_task, mock.patch.object(
             agentd.core, "publish_result", side_effect=RuntimeError("network down")
@@ -226,7 +228,9 @@ class AgentDaemonSafetyTests(unittest.TestCase):
     def test_execute_task_can_leave_remote_status_to_repository_worker(self) -> None:
         task = self.task("local-status-only")
         completed = {"id": "local-status-only", "status": "done", "finished_at": "now"}
-        with mock.patch.object(agentd.runtime, "process_task", return_value=completed), mock.patch.object(agentd, "flush_remote_progress", return_value=True), mock.patch.object(agentd, "persist_result_spool"), mock.patch.object(agentd, "publish_durable_result"), mock.patch.object(agentd, "publish_run_state") as publish_run, mock.patch.object(agentd, "publish_daemon_status") as publish_status, mock.patch.object(agentd, "release_task_claim"), mock.patch.object(agentd, "clear_current_task"):
+        with mock.patch.object(
+            agentd, "macos_task_admission", return_value=nullcontext()
+        ), mock.patch.object(agentd.runtime, "process_task", return_value=completed), mock.patch.object(agentd, "flush_remote_progress", return_value=True), mock.patch.object(agentd, "persist_result_spool"), mock.patch.object(agentd, "publish_durable_result"), mock.patch.object(agentd, "publish_run_state") as publish_run, mock.patch.object(agentd, "publish_daemon_status") as publish_status, mock.patch.object(agentd, "release_task_claim"), mock.patch.object(agentd, "clear_current_task"):
             outcome = agentd.execute_task(task, remote_daemon_status=False, remote_result_published=False)
         self.assertEqual(outcome, "published")
         self.assertFalse(publish_run.call_args.kwargs["force_remote"])

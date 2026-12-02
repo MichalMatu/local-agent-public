@@ -118,3 +118,26 @@ test("select parent reads only active browser URL and posts it through authentic
   h.context.chrome.tabs.query = async () => [{ id: 12, url: "https://evil.test/" }];
   assert.equal((await h.context.githubFirstLocalSelectParent()).ok, false);
 });
+
+test("Q38: rejected composer lane releases queued work without replay", async () => {
+  const h = harness();
+  const lane = vm.runInContext("bridgeChatDelivery", h.context);
+  const size = () => vm.runInContext("bridgeChatDeliveryTails.size", h.context);
+  const a = "https://chatgpt.com/c/a", b = "https://chatgpt.com/c/b";
+  let fail, entered;
+  const gate = new Promise((_,reject) => { fail = reject; });
+  const started = new Promise(resolve => { entered = resolve; });
+  const calls = [];
+  const first = lane(a, async () => { calls.push("a-first"); entered(); await gate; });
+  const rejected = assert.rejects(first, /fixture channel failure/);
+  await started;
+  const second = lane(a, async () => { calls.push("a-second"); return "next"; });
+  await lane(b, async () => { calls.push("b"); });
+  assert.deepEqual(calls, ["a-first","b"]);
+  assert.equal(size(),1);
+  fail(Error("fixture channel failure"));
+  await rejected;
+  assert.equal(await second,"next");
+  assert.deepEqual(calls,["a-first","b","a-second"]);
+  assert.equal(size(),0);
+});

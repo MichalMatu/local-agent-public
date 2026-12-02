@@ -9,19 +9,22 @@ import hashlib
 import json
 import os
 import queue
+import select
 import signal
 import subprocess
 import tempfile
 import threading
 import time
-from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, TextIO
 
+from linux_agent.foundation.buffers import BoundedTextBuffer as BoundedTextBuffer
+
 OUTPUT_QUEUE_CAPACITY = 256
 INHERITED_STOP_ENV = "LOCAL_AGENT_INHERITED_STOP_REQUEST"
 OUTPUT_READ_SIZE = 8192
+POST_EXIT_OUTPUT_DRAIN_SECONDS = 2.0
 LEASE_FDS_ENV = "LOCAL_AGENT_LEASE_FDS"
 LEASE_KEYS_DIGEST_ENV = "LOCAL_AGENT_LEASE_KEYS_DIGEST"
 RESOURCE_LEASE_FDS_ENV = "LOCAL_AGENT_RESOURCE_LEASE_FDS"
@@ -295,52 +298,6 @@ def atomic_write_text(path: Path, text: str) -> None:
     fsync_directory(path.parent)
 
 
-class BoundedTextBuffer:
-    """Retain only the newest text up to a strict character limit."""
-
-    def __init__(self, limit: int) -> None:
-        if limit < 1:
-            raise ValueError("buffer limit must be positive")
-        self.limit = limit
-        self._chunks: deque[str] = deque()
-        self._chars = 0
-        self._total_chars = 0
-
-    def append(self, text: str) -> None:
-        if not text:
-            return
-        self._total_chars += len(text)
-        if len(text) >= self.limit:
-            self._chunks.clear()
-            self._chunks.append(text[-self.limit :])
-            self._chars = self.limit
-            return
-
-        self._chunks.append(text)
-        self._chars += len(text)
-        overflow = self._chars - self.limit
-        while overflow > 0 and self._chunks:
-            first = self._chunks[0]
-            if len(first) <= overflow:
-                self._chunks.popleft()
-                self._chars -= len(first)
-                overflow = self._chars - self.limit
-                continue
-            self._chunks[0] = first[overflow:]
-            self._chars -= overflow
-            overflow = 0
-
-    def text(self) -> str:
-        return "".join(self._chunks)
-
-    def __len__(self) -> int:
-        return self._chars
-
-    @property
-    def truncated(self) -> bool:
-        return self._total_chars > self.limit
-
-
 @dataclass
 class OutputPump:
     process: subprocess.Popen[str]
@@ -475,8 +432,18 @@ def start_output_pump(
         pending = ""
         try:
             descriptor = proc.stdout.fileno()
+            os.set_blocking(descriptor, False)
+            poller = select.poll()
+            poller.register(descriptor, select.POLLIN | select.POLLHUP | select.POLLERR)
             while not stop_event.is_set():
-                raw = os.read(descriptor, read_size)
+                if not poller.poll(100):
+                    continue
+                if stop_event.is_set():
+                    return
+                try:
+                    raw = os.read(descriptor, read_size)
+                except BlockingIOError:
+                    continue
                 if not raw:
                     break
                 pump.note_activity()
@@ -675,6 +642,8 @@ def run_argv_bounded(
     timed_out = False
     background_process_leak = False
     direct_process_finished = False
+    output_drain_deadline: float | None = None
+    output_drain_incomplete = False
 
     try:
         while True:
@@ -686,6 +655,7 @@ def run_argv_bounded(
             if proc.poll() is not None and not direct_process_finished:
                 direct_process_finished = True
                 background_process_leak = terminate_remaining_process_group(proc, log)
+                output_drain_deadline = time.monotonic() + POST_EXIT_OUTPUT_DRAIN_SECONDS
 
             try:
                 item = pump.queue.get(timeout=0.05 if direct_process_finished else 0.25)
@@ -697,6 +667,10 @@ def run_argv_bounded(
                 pass
 
             if direct_process_finished and reader_done:
+                break
+            if output_drain_deadline is not None and time.monotonic() >= output_drain_deadline:
+                background_process_leak = output_drain_incomplete = True
+                log("stdout EOF not observed within post-exit drain grace")
                 break
     finally:
         if proc.poll() is None:
@@ -722,5 +696,11 @@ def run_argv_bounded(
         result["output_truncated"] = True
     if background_process_leak:
         result["background_process_leak"] = True
-        result["failure_reason"] = "background_process_leak"
+        result["direct_exit_code"] = proc.returncode
+        if not timed_out:
+            result["failure_reason"] = "background_process_leak"
+    if timed_out:
+        result["failure_reason"] = "command_timeout"
+    if output_drain_incomplete:
+        result["post_exit_output_incomplete"] = True
     return result

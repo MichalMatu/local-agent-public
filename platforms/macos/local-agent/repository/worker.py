@@ -9,7 +9,7 @@ import re
 import signal
 import threading
 from collections.abc import Iterator
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +21,7 @@ import local_agent.daemon.service as agentd
 from local_agent.supervisor.macos_release_admission import (
     MacReleaseAdmissionBlocked, macos_task_admission,
 )
+from local_agent.repository import cache_policy, status_policy
 from local_agent.repository.binding import validate_repository_control_binding
 from local_agent.repository.host_admission import HostAdmissionBlocked
 from local_agent.repository.host_execution import (
@@ -177,21 +178,6 @@ def repository_status_fields(repository: RepositoryContext) -> dict[str, Any]:
     return fields
 
 
-_REMOTE_STATUS_MATCH_FIELDS = (
-    "state",
-    "daemon_version",
-    "self_revision",
-    "repository_id",
-    "repository",
-    "agent_binding",
-    "control_branch",
-    "default_branch",
-    "execution_model",
-    "supervisor_pid",
-    "execution_variant",
-)
-
-
 def _remote_repository_status() -> dict[str, Any]:
     path = core.CONTROL / agentd.REMOTE_DAEMON_STATUS
     try:
@@ -201,34 +187,11 @@ def _remote_repository_status() -> dict[str, Any]:
     return payload if isinstance(payload, dict) else {}
 
 
-def repository_remote_status_due(
-    current: dict[str, Any],
-    remote: dict[str, Any],
-    *,
-    now: datetime | None = None,
-) -> bool:
-    """Return whether repository status must be refreshed on the remote branch."""
-    if not remote:
-        return True
-    if any(remote.get(field) != current.get(field) for field in _REMOTE_STATUS_MATCH_FIELDS):
-        return True
-
-    raw_updated_at = remote.get("updated_at")
-    if not isinstance(raw_updated_at, str) or not raw_updated_at:
-        return True
-    try:
-        updated_at = datetime.fromisoformat(raw_updated_at)
-    except ValueError:
-        return True
-    if updated_at.tzinfo is None:
-        return True
-
-    reference = now or datetime.now(timezone.utc)
-    age = max(
-        0.0,
-        (reference.astimezone(timezone.utc) - updated_at.astimezone(timezone.utc)).total_seconds(),
+def repository_remote_status_due(current: dict[str, Any], remote: dict[str, Any],
+                                 *, now: datetime | None = None) -> bool:
+    return status_policy.repository_remote_status_due(
+        current, remote, heartbeat_seconds=agentd.REMOTE_HEARTBEAT_SECONDS, now=now,
     )
-    return age >= agentd.REMOTE_HEARTBEAT_SECONDS
 
 
 def publish_repository_status(
@@ -690,7 +653,12 @@ def _poll_repository_once_admitted(repository: RepositoryContext) -> bool:
     previous_version = agentd.DAEMON_VERSION
     agentd.DAEMON_VERSION = MULTIREPO_DAEMON_VERSION
     try:
-        sync_control_quietly()
+        cache_policy.sync_with_cache_diagnosis(
+            core, repository, repository_state_dir(repository), sync_control_quietly,
+            agentd.atomic_write_json,
+            has_pending_publications=agentd.has_pending_publications,
+            has_pending_tasks=lambda: agent_operator.is_disabled() or bool(agentd.pending_tasks()),
+        )
         if agent_operator.is_disabled():
             publish_repository_status(
                 repository,
@@ -711,6 +679,13 @@ def _poll_repository_once_admitted(repository: RepositoryContext) -> bool:
         pending = agentd.pending_tasks()
         if not pending:
             state = "publication_pending" if agentd.has_pending_publications() else "idle"
+            if state == "idle":
+                cache_policy.maintain_idle_cache(
+                    core, repository, repository_state_dir(repository),
+                    has_pending_publications=agentd.has_pending_publications,
+                    has_pending_tasks=lambda: agent_operator.is_disabled() or bool(agentd.pending_tasks()),
+                    write_json=agentd.atomic_write_json,
+                )
             publish_repository_status(
                 repository,
                 state,

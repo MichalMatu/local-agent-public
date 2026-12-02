@@ -9,8 +9,8 @@ const read = name => fs.readFileSync(path.join(__dirname, name), "utf8");
 const manifest = JSON.parse(read("manifest.json"));
 const production = read("service_worker.js");
 
-test("production bridge has only GitHub-first transport and no DOM answer reader", () => {
-  assert.equal(manifest.version, "0.9.8");
+test("production bridge keeps GitHub-first transport separate from on-demand diagnostics", () => {
+  assert.equal(manifest.version, "0.9.34");
   assert.equal(manifest.content_scripts, undefined);
   assert.equal(manifest.host_permissions.includes("https://api.github.com/*"), false);
   assert.equal(manifest.host_permissions.includes("http://127.0.0.1:8768/*"), true);
@@ -50,10 +50,11 @@ test("extension starts without injecting DOM scripts or GitHub credentials", asy
         onStartup: { addListener: callback => { listeners.startup = callback; } },
         onMessage: { addListener: callback => { listeners.message = callback; } },
       },
-      alarms: { create: async () => true, clear: async () => true, onAlarm: { addListener: callback => { listeners.alarm = callback; } } },
+      tabs: { query: async () => [], onActivated: {addListener: callback=>{listeners.activated=callback;}}, onUpdated:{addListener: callback=>{listeners.updated=callback;}} },
+      alarms: { get: async () => undefined, create: async () => true, clear: async () => true, onAlarm: { addListener: callback => { listeners.alarm = callback; } } },
       storage: {
         local: {
-          get: async key => key === null ? { ...values } : { [key]: values[key] },
+          get: async key => key === null ? { ...values } : Array.isArray(key) ? Object.fromEntries(key.filter(k => Object.hasOwn(values,k)).map(k => [k,values[k]])) : { [key]: values[key] },
           set: async patch => { Object.assign(values, patch); }
         },
         session: { get: async () => ({}), set: async () => undefined }
@@ -64,22 +65,24 @@ test("extension starts without injecting DOM scripts or GitHub credentials", asy
     for (const name of names) { loaded.push(name); vm.runInContext(read(name), context); }
   };
   vm.runInContext(production, context);
-  assert.equal(loaded.length, 6); // GitHub-first transport plus optional local timer.
+  assert.equal(loaded.length, 15); // GitHub-first transport plus optional local timer.
   assert.equal(typeof listeners.alarm, "function");
   assert.equal(typeof listeners.message, "function");
   assert.equal(loaded.some(x => /conversation_fabric_(worker|content)|worker_delivery|worker_conversation_fabric/.test(x)), false);
   assert.equal(loaded.includes("worker_spawn.js"), true);
-  assert.equal(loaded.includes("auto_wake.js"), true);
+  assert.equal(loaded.includes("mvp/controller.js"), true);
+  assert.equal(loaded.includes("mvp/diagnostics/dom_reader.js"), false);
+  assert.equal(loaded.includes("mvp/diagnostics/service.js"), true);
   assert.equal(loaded.includes("github_first_prompt_content.js"), false);
   await new Promise(resolve => {
     listeners.message({ type: "bridge:github-first-local-pair", key: "Z".repeat(48) },
-      { id: "valid-extension", url: "chrome-extension://valid-extension/popup.html" },
+      { id: "valid-extension", url: "chrome-extension://valid-extension/" + manifest.action.default_popup },
       reply => { assert.equal(reply.ok, true); resolve(); });
   });
   assert.equal(values.githubFirstLocalBridgeKeyV1, "Z".repeat(48));
   await new Promise(resolve => {
     listeners.message({ type: "bridge:github-first-local-status" },
-      { id: "valid-extension", url: "chrome-extension://valid-extension/popup.html" },
+      { id: "valid-extension", url: "chrome-extension://valid-extension/" + manifest.action.default_popup },
       reply => { assert.equal(reply.paired, true); assert.equal(reply.reachable, true); assert.equal(reply.sendReleased, true); resolve(); });
   });
 });

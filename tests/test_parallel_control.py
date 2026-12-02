@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import contextlib
 from dataclasses import replace
+import fcntl
 import json
 import tempfile
+from types import SimpleNamespace
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -12,6 +14,7 @@ import local_agent.supervisor.orchestrator as parallel
 import local_agent.daemon.service as agentd
 from local_agent.foundation.process import ExecutionLeaseBusy
 from local_agent.repository.context import RepositoryContext
+from local_agent.supervisor import macos_release_admission as gate
 
 
 def repository(root: Path) -> RepositoryContext:
@@ -181,6 +184,79 @@ class ParallelControlProbeTests(unittest.TestCase):
         self.assertEqual(status_extra["execution_model"], parallel.PARALLEL_EXECUTION_MODEL)
         self.assertEqual(status_extra["max_parallel_workers"], 2)
         self.assertEqual(status_extra["supervisor_control_repository"], repo.repository_id)
+
+    def test_frozen_control_paths_do_not_sync_or_acquire_repository_leases(self) -> None:
+        repo = repository(self.root)
+        config = self.state_dir / gate.CONFIG
+        config.touch(mode=0o600)
+        config.write_text('{"version":1,"enabled":true}')
+        marker = self.state_dir / gate.FROZEN
+        marker.touch(mode=0o600)
+        marker.write_text('{"state":"draining"}')
+        with (
+            mock.patch.object(gate.sys, "platform", "darwin"),
+            mock.patch.object(parallel.supervisor_control, "sync_control_quietly") as sync,
+            mock.patch.object(parallel, "acquire_execution_leases") as global_leases,
+            mock.patch.object(parallel.serial_worker, "acquire_execution_leases") as repo_leases,
+        ):
+            self.assertEqual(parallel.probe_control_request(repo), parallel.ControlProbeResult.DEFERRED)
+            self.assertFalse(parallel.service_control([repo], registry_path=None, max_workers=2, once=False))
+            self.assertFalse(parallel.service_operator_result_publication([repo], max_workers=2))
+        sync.assert_not_called()
+        global_leases.assert_not_called()
+        repo_leases.assert_not_called()
+        self.assertEqual(json.loads(self.status_path.read_text())["state"], "idle")
+
+    def test_admitted_control_sync_must_finish_before_exclusive_release_fence(self) -> None:
+        repo = repository(self.root)
+        config = self.state_dir / gate.CONFIG
+        config.touch(mode=0o600)
+        config.write_text('{"version":1,"enabled":true}')
+        lock = self.state_dir / gate.LOCK
+
+        def sync_control():
+            with lock.open("r+") as handle:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        with (
+            mock.patch.object(gate.sys, "platform", "darwin"),
+            mock.patch.object(parallel.serial_worker, "repository_execution_lease",
+                              return_value=contextlib.nullcontext()),
+            mock.patch.object(parallel.supervisor_control, "bind_supervisor_control"),
+            mock.patch.object(parallel.supervisor_control, "sync_control_quietly", side_effect=sync_control) as sync,
+            mock.patch.object(parallel, "handle_bound_disable_control", return_value=True),
+        ):
+            self.assertEqual(parallel.probe_control_request(repo), parallel.ControlProbeResult.CLEAR)
+        sync.assert_called_once()
+        with lock.open("r+") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_frozen_scheduler_keeps_heartbeat_and_skips_polling(self) -> None:
+        (self.state_dir / gate.FROZEN).write_text('{"state":"draining"}')
+        repo = repository(self.root)
+        for disabled in (False, True):
+            with (
+                self.subTest(disabled=disabled),
+                mock.patch.object(parallel, "parse_args",
+                                  return_value=SimpleNamespace(registry=None, max_workers=2, once=False)),
+                mock.patch.object(agentd, "acquire_daemon_lock"),
+                mock.patch.object(parallel, "_daemon_lock_handle", None),
+                mock.patch.object(parallel, "install_signal_handlers"),
+                mock.patch.object(parallel, "load_repository_registry", return_value=[repo]) as registry,
+                mock.patch.object(parallel.agent_operator, "is_disabled", return_value=disabled),
+                mock.patch.object(parallel, "service_control") as control,
+                mock.patch.object(parallel.host_remote_worker, "host_intake_polling_enabled") as discover,
+                mock.patch.object(parallel.time, "sleep", side_effect=SystemExit),
+                self.assertRaises(SystemExit),
+            ):
+                parallel.main()
+            registry.assert_called_once()  # Startup validation only.
+            control.assert_not_called()
+            discover.assert_not_called()
+            status = json.loads(self.status_path.read_text())
+            self.assertEqual(status["state"], "disabled" if disabled else "idle")
+            self.assertEqual(status["active_worker_count"], 0)
 
     def test_host_control_skips_legacy_conversation_update_and_observability(self) -> None:
         host = replace(repository(self.root), host_id="worker-a", host_mailbox_enabled=True)

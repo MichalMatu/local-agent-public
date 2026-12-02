@@ -146,6 +146,8 @@ class InstalledUpdateIntegrationTests(unittest.TestCase):
         self.original = git(["rev-parse", "HEAD"], cwd=self.checkout).strip()
         self.enterContext(mock.patch.object(service, "SELF_REPO", self.checkout))
         self.enterContext(mock.patch.object(service, "STATE_DIR", self.state))
+        self.enterContext(mock.patch.object(service, "LOCAL_STATUS_PATH", self.state / "status.json"))
+        self.enterContext(mock.patch.object(service, "publish_control_json"))
         self.enterContext(mock.patch.object(local, "STATE_DIR", self.state))
         self.enterContext(mock.patch.object(local, "DISABLED_PATH", self.state / "disabled.json"))
         self.enterContext(
@@ -212,7 +214,9 @@ class InstalledUpdateIntegrationTests(unittest.TestCase):
             "from local_agent.daemon import service\n"
             f"service.SELF_REPO = Path({str(self.checkout)!r})\n"
             f"service.STATE_DIR = Path({str(self.state)!r})\n"
+            "service.LOCAL_STATUS_PATH = service.STATE_DIR / 'status.json'\n"
             "service.REJECTED_UPDATE_PATH = service.STATE_DIR / 'rejected.json'\n"
+            "service.publish_control_json = lambda *args, **kwargs: None\n"
             "def validate():\n"
             f" Path({str(ready)!r}).touch()\n"
             " time.sleep(30)\n return True, ''\n"
@@ -239,6 +243,7 @@ class InstalledUpdateIntegrationTests(unittest.TestCase):
                 "candidate_revision": target,
             },
         )
+        self.assertEqual(json.loads((self.state / "status.json").read_text())["state"], "self_updating")
         with self.assertRaisesRegex(RuntimeError, "operator recovery"):
             local.enable_agent()
 

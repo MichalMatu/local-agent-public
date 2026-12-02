@@ -94,7 +94,6 @@ def _clone_if_missing(
     single_branch: bool,
     label: str,
     shallow_depth: int | None = None,
-    partial_clone: bool = False,
     sparse_paths: tuple[str, ...] = (),
     no_tags: bool = False,
 ) -> bool:
@@ -110,8 +109,6 @@ def _clone_if_missing(
         if shallow_depth < 1:
             raise ValueError("shallow_depth must be positive")
         command.extend(["--depth", str(shallow_depth)])
-    if partial_clone:
-        command.append("--filter=blob:none")
     if sparse_paths:
         command.append("--sparse")
     if no_tags:
@@ -188,7 +185,6 @@ def provision_repository(repository: RepositoryContext) -> dict[str, bool]:
             single_branch=True,
             label="control",
             shallow_depth=storage.CONTROL_HISTORY_DEPTH,
-            partial_clone=True,
             sparse_paths=storage.CONTROL_SPARSE_PATHS,
             no_tags=True,
         )
@@ -200,7 +196,6 @@ def provision_repository(repository: RepositoryContext) -> dict[str, bool]:
             single_branch=True,
             label="control",
             shallow_depth=1,
-            partial_clone=True,
             sparse_paths=storage.CONTROL_SPARSE_PATHS,
             no_tags=True,
         )

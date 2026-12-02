@@ -7,11 +7,21 @@ import re
 import stat
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from local_agent.foundation.control_rebase_salvage import preserve_orphan_control_files
+from local_agent.foundation.foreign_host_result_recovery import recover_published_foreign_host_results
 from local_agent.foundation.git_lock_recovery import recover_preboot_shallow_lock
+
+from local_agent.foundation.git_network_state import (
+    CONTROL_GIT_CIRCUIT_OPEN_SECONDS as CONTROL_GIT_CIRCUIT_OPEN_SECONDS,
+    TRANSIENT_GIT_NETWORK_MARKERS as TRANSIENT_GIT_NETWORK_MARKERS,
+    GitNetworkCircuitBreaker as GitNetworkCircuitBreaker,
+    control_network_circuit as control_network_circuit,
+    git_failure_diagnostic as git_failure_diagnostic,
+    is_transient_git_network_failure as is_transient_git_network_failure,
+)
 
 CONTROL_HISTORY_DEPTH = 256
 CONTROL_HISTORY_WARNING_COMMITS = CONTROL_HISTORY_DEPTH * 2
@@ -37,50 +47,6 @@ CONTROL_RECOVERABLE_UNTRACKED_BASENAMES = frozenset({".DS_Store"})
 GIT_NETWORK_RETRY_DELAYS = (2.0,)
 GIT_NETWORK_ATTEMPT_TIMEOUT_MAX = 20
 CONTROL_GIT_SLOW_RETRY_TIMEOUT_MAX = 45
-CONTROL_GIT_CIRCUIT_OPEN_SECONDS = 30.0
-TRANSIENT_GIT_NETWORK_MARKERS = (
-    "connection closed by",
-    "connection reset by peer",
-    "connection timed out",
-    "operation timed out",
-    "network is unreachable",
-    "could not resolve host",
-    "could not resolve hostname",
-    "remote end hung up unexpectedly",
-    "ssh_exchange_identification: connection closed",
-    "kex_exchange_identification: read: connection reset",
-    "rpc failed; curl 56",
-    "gnutls recv error",
-    "tls connection was non-properly terminated",
-    "the requested url returned error: 502",
-    "the requested url returned error: 503",
-    "the requested url returned error: 504",
-    "curl 28",
-    "curl 52",
-    "curl 55",
-)
-
-
-@dataclass
-class GitNetworkCircuitBreaker:
-    """Process-local guard that suppresses repeated control-plane network stalls."""
-
-    open_seconds: float = CONTROL_GIT_CIRCUIT_OPEN_SECONDS
-    open_until: float = 0.0
-
-    def retry_after(self, now: float) -> float:
-        return max(0.0, self.open_until - now)
-
-    def open(self, now: float) -> None:
-        self.open_until = now + self.open_seconds
-
-    def reset(self) -> None:
-        self.open_until = 0.0
-
-
-CONTROL_GIT_NETWORK_CIRCUIT = GitNetworkCircuitBreaker()
-
-
 def bounded_control_pull_args(branch: str) -> list[str]:
     """Git arguments that keep control history bounded and remote ACK refs exact."""
     remote_tracking = f"refs/remotes/origin/{branch}"
@@ -93,38 +59,6 @@ def bounded_control_pull_args(branch: str) -> list[str]:
         "origin",
         f"+refs/heads/{branch}:{remote_tracking}",
     ]
-
-
-def is_transient_git_network_failure(result: dict[str, Any]) -> bool:
-    """Return True only for failures that look like temporary network transport errors."""
-    if int(result.get("exit_code", 0)) == 0:
-        return False
-    if bool(result.get("network_circuit_open")):
-        return True
-    if bool(result.get("timed_out")):
-        return True
-    output = str(result.get("output", "")).lower()
-    return any(marker in output for marker in TRANSIENT_GIT_NETWORK_MARKERS)
-
-
-def git_failure_diagnostic(result: dict[str, Any]) -> str:
-    """Return non-empty bounded diagnostics even when Git emitted no text."""
-    output = str(result.get("output", "")).strip()
-    if output:
-        return output
-
-    details = [f"exit_code={int(result.get('exit_code', 1))}"]
-    if bool(result.get("timed_out")):
-        details.append("timed_out=true")
-    if bool(result.get("background_process_leak")):
-        details.append("background_process_leak=true")
-    failure_reason = str(result.get("failure_reason", "")).strip()
-    if failure_reason:
-        details.append(f"failure_reason={failure_reason}")
-    elapsed = result.get("elapsed_seconds")
-    if isinstance(elapsed, (int, float)):
-        details.append(f"elapsed_seconds={float(elapsed):.3f}")
-    return "git failed without output (" + ", ".join(details) + ")"
 
 
 def run_git_with_network_retry(
@@ -424,12 +358,16 @@ def recover_daemon_owned_control_changes(
         and not (allow_legacy_task_gc and _recoverable_runtime_task_deletion(code, path))
         and not _recoverable_untracked_control_noise(code, path)
     )
+    if unexpected and allow_legacy_task_gc and recover_published_foreign_host_results(
+        core_module, tasks_dir=tasks_dir, entries=entries,
+    ):
+        return recover_daemon_owned_control_changes(core_module, tasks_dir=tasks_dir)
+
     if unexpected:
         raise RuntimeError(
             "control checkout has unexpected local changes: "
             + ", ".join(unexpected)
         )
-
     # Finder's harmless metadata must not produce one log line per Git poll.
     # Preserve diagnostics for interrupted real daemon publications.
     meaningful = tuple(sorted({
@@ -531,7 +469,6 @@ def recover_interrupted_control_rebase(
     branch = core_module.CONTROL_BRANCH
     if values["head-name"] != f"refs/heads/{branch}":
         raise RuntimeError("unfinished Git rebase targets a different mailbox branch")
-    recover_daemon_owned_control_changes(core_module, tasks_dir=tasks_dir)
     def checked(args: list[str]) -> dict:
         result = core_module.process(args, checkout, timeout=30, log_commands=False)
         if result["exit_code"] != 0:
@@ -569,6 +506,7 @@ def recover_interrupted_control_rebase(
         core_module,
         ["git", "fetch", "--depth", str(CONTROL_HISTORY_DEPTH), "--no-tags", "origin",
          f"+refs/heads/{branch}:refs/remotes/origin/{branch}"], checkout,
+        circuit_breaker=control_network_circuit(checkout),
     )
     if fetched["exit_code"] != 0:
         raise RuntimeError(git_failure_diagnostic(fetched))
@@ -584,6 +522,22 @@ def recover_interrupted_control_rebase(
         checked(["git", "update-ref", recovery_ref, tip, "0" * 40])
     elif existing["exit_code"] != 0 or str(existing["output"]).strip() != tip:
         raise RuntimeError("existing interrupted-rebase recovery ref differs; recovery refused")
+    # An interrupted pull can expose the new remotely committed task and
+    # older runtime GC records as untracked files. Preserve their bytes in
+    # a private Git-local archive before clearing this disposable mailbox.
+    # Never discard an unknown owner path or replay any finished command.
+    untracked = tuple(path for code, path in _control_status_entries(core_module)
+                      if code == "??")
+    # Flat legacy artifacts belong only to the legacy mailbox. A host-scoped
+    # worker cannot detach another host's or the legacy worker's records.
+    if untracked and tasks_dir != ".agent/tasks":
+        raise RuntimeError("untracked host control records require manual inspection")
+    rescued = preserve_orphan_control_files(checkout, tip, untracked)
+    recover_daemon_owned_control_changes(core_module, tasks_dir=tasks_dir)
+    if rescued:
+        logger = getattr(core_module, "log", None)
+        if callable(logger):
+            logger(f"preserved {rescued} orphaned control JSON files during rebase recovery")
     for args in (
         ["git", "rebase", "--quit"],
         ["git", "checkout", branch],
@@ -597,6 +551,36 @@ def recover_interrupted_control_rebase(
     return True
 
 
+def control_heads_match(core_module: Any) -> bool:
+    """Skip integration only when both local refs and the advertised tip agree."""
+    branch = core_module.CONTROL_BRANCH
+    local = core_module.process(
+        ["git", "rev-parse", "--verify", "HEAD"],
+        core_module.CONTROL, timeout=30, log_commands=False,
+    )
+    tracking = core_module.process(
+        ["git", "rev-parse", "--verify", f"refs/remotes/origin/{branch}"],
+        core_module.CONTROL, timeout=30, log_commands=False,
+    )
+    if local["exit_code"] != 0 or tracking["exit_code"] != 0:
+        return False
+    tip = str(local.get("output", "")).strip()
+    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", tip):
+        return False
+    if str(tracking.get("output", "")).strip() != tip:
+        return False
+    ref = f"refs/heads/{branch}"
+    remote = run_git_with_network_retry(
+        core_module, ["git", "ls-remote", "--exit-code", "--refs", "origin", ref],
+        core_module.CONTROL, log_commands=False,
+        circuit_breaker=control_network_circuit(core_module.CONTROL),
+        slow_retry_timeout=CONTROL_GIT_SLOW_RETRY_TIMEOUT_MAX,
+    )
+    if remote["exit_code"] != 0:
+        raise RuntimeError(git_failure_diagnostic(remote))
+    return str(remote.get("output", "")).strip() == f"{tip}\t{ref}"
+
+
 def sync_control(core_module: Any, *, tasks_dir: str = ".agent/tasks") -> None:
     """Synchronize one mailbox without cleaning another host's runtime artifacts."""
     _, legacy_mailbox = _recoverable_control_paths(tasks_dir)
@@ -604,6 +588,8 @@ def sync_control(core_module: Any, *, tasks_dir: str = ".agent/tasks") -> None:
         recover_preboot_shallow_lock(core_module)
         recover_interrupted_control_rebase(core_module, tasks_dir=tasks_dir)
         require_control_rebase_clear(core_module.CONTROL)
+        if not legacy_mailbox:
+            recover_published_foreign_host_results(core_module, tasks_dir=tasks_dir)
         recover_daemon_owned_control_changes(core_module, tasks_dir=tasks_dir)
         branch = core_module.process(
             ["git", "symbolic-ref", "--quiet", "--short", "HEAD"],
@@ -622,19 +608,19 @@ def sync_control(core_module: Any, *, tasks_dir: str = ".agent/tasks") -> None:
             if result["exit_code"] != 0:
                 raise RuntimeError(result["output"])
 
-        result = run_git_with_network_retry(
-            core_module,
-            ["git", *bounded_control_pull_args(core_module.CONTROL_BRANCH)],
-            core_module.CONTROL,
-            circuit_breaker=CONTROL_GIT_NETWORK_CIRCUIT,
-            slow_retry_timeout=CONTROL_GIT_SLOW_RETRY_TIMEOUT_MAX,
-        )
-        if result["exit_code"] != 0:
-            raise RuntimeError(result["output"])
+        if not control_heads_match(core_module):
+            result = run_git_with_network_retry(
+                core_module,
+                ["git", *bounded_control_pull_args(core_module.CONTROL_BRANCH)],
+                core_module.CONTROL,
+                circuit_breaker=control_network_circuit(core_module.CONTROL),
+                slow_retry_timeout=CONTROL_GIT_SLOW_RETRY_TIMEOUT_MAX,
+            )
+            if result["exit_code"] != 0:
+                raise RuntimeError(result["output"])
 
     if not legacy_mailbox:
-        # Legacy GC deletes legacy tasks/results and can compact control history.
-        # A host-only worker must never perform those repository-global writes.
+        # Host-only workers must never prune legacy repository history.
         return
     try:
         from local_agent.repository.cleanup import prune_control_runtime
@@ -675,6 +661,7 @@ def publish_control_commit(
     """Rebase and push an existing commit, boundedly reconciling concurrent writers."""
     if isinstance(attempts, bool) or not isinstance(attempts, int) or not 1 <= attempts <= 3:
         raise ValueError("control publication attempts must be in range 1..3")
+    circuit = control_network_circuit(core_module.CONTROL)
     for attempt in range(attempts):
         require_control_rebase_clear(core_module.CONTROL)
         pull = run_git_with_network_retry(
@@ -683,6 +670,7 @@ def publish_control_commit(
             core_module.CONTROL,
             timeout=timeout,
             log_commands=log_commands,
+            circuit_breaker=circuit,
         )
         if pull["exit_code"] != 0:
             raise RuntimeError(git_failure_diagnostic(pull))
@@ -694,6 +682,7 @@ def publish_control_commit(
             core_module.CONTROL,
             timeout=timeout,
             log_commands=log_commands,
+            circuit_breaker=circuit,
         )
         if push["exit_code"] == 0:
             return True

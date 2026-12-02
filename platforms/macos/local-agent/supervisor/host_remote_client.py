@@ -30,6 +30,24 @@ from local_agent.supervisor.host_tasks import (
 _SHA = re.compile(r"^[0-9a-f]{40}$")
 _DIGEST = re.compile(r"^[0-9a-f]{64}$")
 _RESULTS_DIR = "task-results"
+_RETIRED_RESULT_BYTES = 4096
+
+
+def validate_retired_result(record: dict[str, Any], source: HostControlSource,
+                            task_id: str, *, expected_digest: str | None = None) -> None:
+    """Strict compact completion record; never grants execution authority."""
+    if (set(record) != {"version", "id", "status", "target_host_id",
+                        "target_installation_id", "task_digest", "result_oid"}
+            or type(record["version"]) is not int or record["version"] != 2
+            or record["id"] != task_id or record["status"] not in ("done", "failed")
+            or record["target_host_id"] != source.host_id
+            or record["target_installation_id"] != source.installation_id
+            or not isinstance(record["task_digest"], str)
+            or not _DIGEST.fullmatch(record["task_digest"])
+            or (expected_digest is not None and record["task_digest"] != expected_digest)
+            or not isinstance(record["result_oid"], str)
+            or not re.fullmatch("(?:[0-9a-f]{40}|[0-9a-f]{64})", record["result_oid"])):
+        raise ValueError("invalid compact host completion record")
 
 
 def stage_host_command(
@@ -141,7 +159,8 @@ def publish_staged_host_command(
     if record["id"] != task_id or task_digest(record) != expected_task_digest:
         raise ValueError("staged host task does not match pinned immutable digest")
     # A tracked or previously published task ID is immutable.
-    if _git(checkout, "ls-tree", "HEAD", "--", relative, limit=2048).strip():
+    result_relative = f"{source.namespace}/{_RESULTS_DIR}/{task_id}.json"
+    if _git(checkout, "ls-tree", "HEAD", "--", relative, result_relative, limit=4096).strip():
         raise ValueError("host task ID exists in the committed control snapshot")
     # Refuse unrelated staged, dirty or untracked files. -z disables quoting.
     status = _git(
@@ -209,6 +228,21 @@ def read_host_command_result(
     raw = _blob_from_snapshot(checkout, expected_control_sha, relative,
                               limit=MAX_LOCAL_REQUEST_BYTES)
     record = _json_object(raw)
+    if record.get("version") == 2:
+        if len(raw.encode("utf-8")) > _RETIRED_RESULT_BYTES:
+            raise ValueError("compact host completion record exceeds byte bound")
+        validate_retired_result(record, source, task_id, expected_digest=expected_task_digest)
+        return {
+            "status": "verified_retired_snapshot",
+            "source_sha": expected_control_sha,
+            "task_id": task_id,
+            "task_digest": expected_task_digest,
+            "payload_retired": True,
+            "result_oid": record["result_oid"],
+            "result": {key: record[key] for key in (
+                "id", "status", "task_digest", "target_host_id", "target_installation_id")},
+            "execution_authority": "not_asserted",
+        }
     if set(record) != {
         "version", "id", "status", "target_host_id",
         "target_installation_id", "task_digest", "result",

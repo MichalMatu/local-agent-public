@@ -5,17 +5,18 @@ Preserve exact-digest grants where configured and durable at-most-once effects.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import stat
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import local_agent.daemon.service as agentd
 import local_agent.operator.local as operator_local
 from local_agent.foundation.process import ExecutionLeaseBusy, fsync_directory
 from local_agent.repository.host_facts import load_local_host_identity
-from local_agent.repository.host_mailbox_reader import _git
+from local_agent.repository.host_mailbox_reader import _git, _blob_from_snapshot, _json_object
 from local_agent.repository.host_routing import HostIdentity, reject_host_namespace_symlinks
 from local_agent.repository.path_safety import has_untrusted_symlink
 from local_agent.runtime.task_contract import task_digest
@@ -30,6 +31,7 @@ from local_agent.supervisor.host_remote_intake import (
     refresh_host_control_checkout,
 )
 from local_agent.supervisor.resources import MachineResourceBusy
+from local_agent.supervisor.host_remote_client import validate_retired_result
 from local_agent.supervisor.macos_release_admission import (
     MacReleaseAdmissionBlocked, macos_task_admission,
 )
@@ -136,6 +138,32 @@ def _published_host_result_names(source: HostControlSource) -> frozenset[str]:
                      if path.startswith(prefix))
 
 
+def _remote_completion_already_published(source: HostControlSource, task_id: str,
+                                         payload: dict) -> bool:
+    """Compare only the observed remote Git snapshot, never checkout-local bytes."""
+    ref = "refs/remotes/origin/agent-control"
+    sha = _git(source.checkout, "rev-parse", "--verify", ref, limit=128).strip()
+    relative = PurePosixPath(f"{source.namespace}/{HOST_REMOTE_RESULT_DIR}/{task_id}.json")
+    if not _git(source.checkout, "ls-tree", sha, "--", relative.as_posix(), limit=2048).strip():
+        return False
+    raw = _blob_from_snapshot(source.checkout, sha, relative,
+                              limit=host_tasks.MAX_LOCAL_REQUEST_BYTES)
+    expected = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+    if raw == expected:
+        return True
+    record = _json_object(raw)
+    if record.get("version") != 2 or len(raw.encode("utf-8")) > 4096:
+        raise ValueError("immutable remote host result conflict")
+    validate_retired_result(record, source, task_id, expected_digest=payload["task_digest"])
+    data = expected.encode("utf-8")
+    oid = record["result_oid"]
+    digest = hashlib.sha1() if len(oid) == 40 else hashlib.sha256()
+    digest.update(b"blob " + str(len(data)).encode("ascii") + b"\0" + data)
+    if record["status"] != payload["status"] or digest.hexdigest() != oid:
+        raise ValueError("compact remote host result differs from durable result")
+    return True
+
+
 def _known_foreign_host_task(path: Path, source: HostControlSource) -> bool:
     """Ignore only unambiguously foreign, well-formed target identities.
 
@@ -188,13 +216,37 @@ def pending_host_task_ids(source: HostControlSource, state_dir: Path, *,
     ))
     remote_results = source.checkout / source.namespace / HOST_REMOTE_RESULT_DIR
     published = _published_host_result_names(source)
+    # Discovery only: take one directory observation instead of probing each
+    # historical result path repeatedly. The worker independently validates
+    # namespace/leaf safety and publication from a fresh authenticated ref.
+    try:
+        with os.scandir(remote_results) as entries:
+            remote_symlinks = {entry.name for entry in entries if entry.is_symlink()}
+    except FileNotFoundError:
+        remote_symlinks = set()
     selected: list[str] = []
+    retired = base / "retired-results"
+    if retired.exists() or retired.is_symlink():
+        host_tasks._require_private_dir(retired)
+    retired_names = {p.name for p in retired.glob("*.json")}
 
     def unpublished(name: str) -> bool:
-        target = remote_results / name
-        if target.is_symlink():
+        if name in remote_symlinks:
             raise ValueError("host task result path is a symlink")
-        return name not in published
+        if name in published:
+            return False
+        if name in retired_names:
+            # An incomplete retirement may still have full bytes available for
+            # ordinary publication retry; never admit a retired execution.
+            receipt = host_tasks.retired_host_result(
+                base, Path(name).stem, identity=HostIdentity(source.host_id, source.installation_id))
+            if receipt is not None and not (results / name).is_file():
+                return False
+        return True
+
+    def already_published(name: str) -> bool:
+        # Preserve the existing symlink rejection path even for published IDs.
+        return name in published and name not in remote_symlinks
 
     # Durably completed results take priority over new tasks. Publication
     # still works if the producer has removed the entire Git inbox.
@@ -202,6 +254,8 @@ def pending_host_task_ids(source: HostControlSource, state_dir: Path, *,
         raise ValueError("private host task ledger directory is a symlink")
     if results.is_dir():
         for item in sorted(results.glob("*.json")):
+            if already_published(item.name):
+                continue
             if (host_tasks._TASK_ID_RE.fullmatch(item.stem)
                     and (approvals / item.name).is_file()
                     and unpublished(item.name)):
@@ -213,9 +267,11 @@ def pending_host_task_ids(source: HostControlSource, state_dir: Path, *,
     # when their original Git task is gone. Recovery holds the runner lock.
     if claims.is_dir():
         for item in sorted(claims.glob("*.json")):
+            if already_published(item.name):
+                continue
             if (host_tasks._TASK_ID_RE.fullmatch(item.stem)
-                    and (approvals / item.name).is_file()
                     and not (results / item.name).exists()
+                    and (approvals / item.name).is_file()
                     and unpublished(item.name)
                     and item.stem not in selected):
                 selected.append(item.stem)
@@ -226,16 +282,17 @@ def pending_host_task_ids(source: HostControlSource, state_dir: Path, *,
         return tuple(selected)
     if not folder.is_dir():
         raise ValueError("host command inbox is not a directory")
-    for item in sorted(folder.iterdir()):
-        if item.is_symlink() or not item.is_file() or item.suffix != ".json":
-            continue
-        task_id = item.stem
-        if (host_tasks._TASK_ID_RE.fullmatch(task_id)
-                and unpublished(item.name) and task_id not in selected
-                and not _known_foreign_host_task(item, source)):
-            selected.append(task_id)
-            if len(selected) >= limit:
-                break
+    with os.scandir(folder) as entries:
+        for entry in sorted(entries, key=lambda item: item.name):
+            if not entry.name.endswith(".json") or not entry.is_file(follow_symlinks=False):
+                continue
+            task_id = entry.name[:-5]
+            if (host_tasks._TASK_ID_RE.fullmatch(task_id)
+                    and unpublished(entry.name) and task_id not in selected
+                    and not _known_foreign_host_task(Path(entry.path), source)):
+                selected.append(task_id)
+                if len(selected) >= limit:
+                    break
     return tuple(selected)
 
 
@@ -300,7 +357,7 @@ def run_remote_host_task_once(
     production_checkout: Path,
 ) -> str:
     """Protect staging, claiming and executing against the optional Mac freeze."""
-    with macos_task_admission(state_dir):
+    with macos_task_admission(state_dir), host_tasks.host_payload_lease(state_dir):
         return _run_remote_host_task_admitted(
             task_id, state_dir=state_dir, operator_checkout=operator_checkout,
             production_checkout=production_checkout,
@@ -326,6 +383,11 @@ def _run_remote_host_task_admitted(
         raise ValueError("operator emergency disable is active")
     if host_tasks._TASK_ID_RE.fullmatch(task_id) is None:
         raise ValueError("invalid remote host task id")
+    base = Path(state_dir) / "host-tasks"
+    retired = host_tasks.retired_host_result(
+        base, task_id, identity=HostIdentity(source.host_id, source.installation_id))
+    if retired is not None and not (base / "results" / f"{task_id}.json").is_file():
+        raise ValueError("retired host task cannot be replayed")
     # Fail before admitting any command when the destination can redirect a
     # result into a different namespace. Recheck after execution for races.
     result_relative = f"{source.namespace}/{HOST_REMOTE_RESULT_DIR}/{task_id}.json"
@@ -409,17 +471,39 @@ def _run_remote_host_task_admitted(
         supervisor_control.bind_supervisor_control(
             source, daemon_version=agentd.DAEMON_VERSION,
         )
+        payload = {
+            "version": 1, "id": task_id, "status": result["status"],
+            "target_host_id": source.host_id,
+            "target_installation_id": source.installation_id,
+            "task_digest": result["task_digest"],
+            "result": result,
+        }
+        if retired is not None:
+            # A crash between the receipt and unlink may leave a full result
+            # available. Only republish the exact original Git blob.
+            data = (json.dumps(payload, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+            oid = retired["result_oid"]
+            digest = hashlib.sha1() if len(oid) == 40 else hashlib.sha256()
+            digest.update(b"blob " + str(len(data)).encode("ascii") + b"\0" + data)
+            if digest.hexdigest() != oid:
+                raise ValueError("retired result bytes differ from original publication")
+        if _remote_completion_already_published(source, task_id, payload):
+            return "published"
+
+        def verify_after_pull() -> None:
+            # The publisher may rebase across a concurrent compaction. Never
+            # allow a local full result commit to resurrect a compact result.
+            if _remote_completion_already_published(source, task_id, payload):
+                if _git(source.checkout, "diff", "--name-only",
+                        "refs/remotes/origin/agent-control", "HEAD", "--",
+                        result_relative, limit=2048).strip():
+                    raise ValueError("remote completion changed during result publication")
+
         agentd.publish_control_json(
             f"{source.namespace}/{HOST_REMOTE_RESULT_DIR}/{task_id}.json",
-            {
-                "version": 1, "id": task_id, "status": result["status"],
-                "target_host_id": source.host_id,
-                "target_installation_id": source.installation_id,
-                "task_digest": result["task_digest"],
-                "result": result,
-            },
+            payload,
             commit_message=f"Host task result: {task_id}",
-            ensure_remote=True,
+            ensure_remote=True, post_pull_validate=verify_after_pull,
         )
     return "published"
 
@@ -456,7 +540,7 @@ def main() -> int:
     except (ExecutionLeaseBusy, HostControlSnapshotChanged) as exc:
         print(f"host intake deferred: {type(exc).__name__}: {exc}", flush=True)
         return HOST_WORKER_CONTROL_DEFERRED
-    except MacReleaseAdmissionBlocked as exc:
+    except (MacReleaseAdmissionBlocked, host_tasks.HostRetentionBusy) as exc:
         print(f"host intake deferred by Mac release fence: {exc}", flush=True)
         return HOST_WORKER_RESOURCE_DEFERRED
     except (ValueError, OSError, RuntimeError) as exc:

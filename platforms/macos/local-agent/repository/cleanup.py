@@ -272,6 +272,7 @@ def _remote_control_sha(core_module: Any) -> str:
         timeout=120,
         log_commands=False,
         environment=environment,
+        circuit_breaker=storage.control_network_circuit(core_module.CONTROL),
     )
     output = _require_control_git(result, "read remote control branch")
     return _parse_remote_branch_sha(output, branch)
@@ -296,6 +297,7 @@ def _fetch_remote_control_tip(core_module: Any) -> str:
         timeout=120,
         log_commands=False,
         environment=environment,
+        circuit_breaker=storage.control_network_circuit(core_module.CONTROL),
     )
     _require_control_git(fetch, "fetch remote control branch for reconciliation")
     return _control_output(
@@ -672,6 +674,7 @@ def prune_control_runtime(core_module: Any) -> dict[str, Any]:
                         timeout=120,
                         log_commands=False,
                         environment=environment,
+                        circuit_breaker=storage.control_network_circuit(core_module.CONTROL),
                     )
                     if pull["exit_code"] != 0:
                         raise RuntimeError(pull["output"])
@@ -683,6 +686,7 @@ def prune_control_runtime(core_module: Any) -> dict[str, Any]:
                         timeout=120,
                         log_commands=False,
                         environment=environment,
+                        circuit_breaker=storage.control_network_circuit(core_module.CONTROL),
                     )
                     if push["exit_code"] != 0:
                         raise RuntimeError(push["output"])

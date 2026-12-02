@@ -182,6 +182,21 @@ class AcceptedServiceRecoveryTests(unittest.TestCase):
         self.assertEqual(result["status"], "waiting_for_active_leases")
         switch.assert_not_called()
 
+    def test_descriptor_capacity_blocks_recovery_before_any_service_change(self):
+        with (
+            mock.patch.object(service, "_reserve_lease_descriptors",
+                              side_effect=service.ExecutionFenceCapacityError("hard limit is 256")),
+            mock.patch.object(service, "_switch") as switch,
+        ):
+            result = service.recover(self.home)
+        self.assertEqual(result["status"], "execution_fence_capacity_blocked")
+        self.assertFalse(result["changed"])
+        self.assertIn("hard limit", result["reason"])
+        switch.assert_not_called()
+        self.assertFalse((self.root / service.TRANSACTION).exists())
+        self.assertFalse((self.state / service.rollout.FROZEN).exists())
+        self.assertEqual(self.plist.read_bytes(), self.previous)
+
     def test_failed_candidate_rolls_back_and_automatic_retry_is_bounded(self):
         with mock.patch.object(service, "_switch", side_effect=[RuntimeError("unhealthy"), None]) as switch:
             with self.assertRaisesRegex(RuntimeError, "unhealthy"):
@@ -249,10 +264,66 @@ class ServiceGitPublicationTests(unittest.TestCase):
             git("commit", "-m", "Task", cwd=producer)
             git("push", "origin", "agent-control", cwd=producer)
             git("clone", "--bare", str(remote), str(cache))
-            service._publish(cache, {".agent/service/result.json": {"status": "completed"}})
+            result_path = ".agent/service/result.json"
+            ack_path = ".agent/service/ack.json"
+            value = {"status": "completed", "request_digest": "a" * 64}
+            service._publish(cache, {result_path: value})
+            first = service._fetch(cache)
+            # Repeating an identical response must not extend Git history.
+            with mock.patch.object(service, "_run", wraps=service._run) as run:
+                service._publish(cache, {result_path: value})
+                self.assertFalse(any(call.args[0][3] in ("commit-tree", "push")
+                                     for call in run.call_args_list))
+            self.assertEqual(service._fetch(cache), first)
+            # Missing ACK must still be repaired; both paths then converge.
+            service._publish(cache, {result_path: value, ack_path: value})
             commit = service._fetch(cache)
+            self.assertNotEqual(commit, first)
+            service._publish(cache, {result_path: value, ack_path: value})
+            self.assertEqual(service._fetch(cache), commit)
+            with self.assertRaisesRegex(ValueError, "conflicting immutable"):
+                service._publish(cache, {result_path: {**value, "request_digest": "b" * 64}})
+            self.assertEqual(service._fetch(cache), commit)
             self.assertEqual(service._blob(cache, commit, ".agent/tasks/untouched.json"), {"id": "untouched"})
-            self.assertEqual(service._blob(cache, commit, ".agent/service/result.json"), {"status": "completed"})
+            self.assertEqual(service._blob(cache, commit, result_path), value)
+            self.assertEqual(service._blob(cache, commit, ack_path), value)
+
+            # Competing writer wins between our fetch and push. If its
+            # response is identical, retry must converge without another
+            # commit/push; unrelated additions must survive a real retry.
+            other = root / "competing-service.git"
+            git("clone", "--bare", str(remote), str(other))
+            for same_response in (True, False):
+                with self.subTest(same_response=same_response):
+                    path = f".agent/service/race-{same_response}.json"
+                    unrelated = ".agent/tasks/competing.json"
+                    competing = {path: value} if same_response else {unrelated: {"id": "competing"}}
+                    real_run = service._run
+                    pushes = []
+                    commits = []
+                    competing_heads = []
+
+                    def race(argv, **kwargs):
+                        if argv[2] == str(cache):
+                            if argv[3] == "commit-tree":
+                                commits.append(argv)
+                            if argv[3] == "push":
+                                pushes.append(argv)
+                                if len(pushes) == 1:
+                                    service._publish(other, competing)
+                                    competing_heads.append(service._fetch(other))
+                        return real_run(argv, **kwargs)
+
+                    with mock.patch.object(service, "_run", side_effect=race):
+                        service._publish(cache, {path: value})
+                    final = service._fetch(cache)
+                    expected_attempts = 1 if same_response else 2
+                    self.assertEqual(len(pushes), expected_attempts)
+                    self.assertEqual(len(commits), expected_attempts)
+                    self.assertEqual(final == competing_heads[0], same_response)
+                    self.assertEqual(service._blob(cache, final, path), value)
+                    if not same_response:
+                        self.assertEqual(service._blob(cache, final, unrelated), {"id": "competing"})
             self.assertFalse((cache / "rebase-merge").exists())
             self.assertEqual(list(root.glob("service-index-*")), [])
 
@@ -340,7 +411,44 @@ class IndependentControllerRefreshTests(unittest.TestCase):
                     updater.refresh(home)
             for name, expected in saved.items():
                 self.assertEqual((package / name).read_bytes(), expected)
+            self.assertFalse((package / "macos_service_git_cache.py").exists())
             self.assertEqual(watcher.read_bytes(), raw)
+
+    def test_refresh_copies_new_updater_git_cache_helper(self):
+        with tempfile.TemporaryDirectory(prefix="service-refresh-new-") as tmp:
+            home = Path(tmp)
+            state = home / "Library/Application Support/local-agent"
+            root = home / updater.UPDATER_ROOT
+            pkg = root / "scripts"
+            pkg.mkdir(parents=True, mode=0o700)
+            root.chmod(0o700)
+            (state / "archives").mkdir()
+            (root / "watch.lock").touch(mode=0o600)
+            for name in ("macos_host_self_update.py", "macos_host_service.py",
+                         "macos_cli_polling_rollout.py"):
+                path = pkg / name
+                path.write_text("# old\n")
+                path.chmod(0o600)
+            watcher = home / "Library/LaunchAgents" / (updater.UPDATER_LABEL + ".plist")
+            watcher.parent.mkdir(parents=True)
+            watcher.write_bytes(plistlib.dumps({
+                "Label": updater.UPDATER_LABEL, "WorkingDirectory": str(root),
+                "ExitTimeOut": 15,
+            }))
+            def git(_source, *args):
+                return "a" * 40 if args[0] == "rev-parse" else ""
+            healthy = {key: True for key in (
+                "definition_matches", "revision_matches", "heartbeat_fresh", "generation_matches",
+            )}
+            with (mock.patch.object(updater, "_git", side_effect=git),
+                  mock.patch.object(service, "adopt_accepted_release"),
+                  mock.patch.object(service, "observation", return_value=healthy),
+                  mock.patch.object(updater, "_reload_updater") as reload):
+                result = updater.refresh(home)
+            self.assertEqual(result["status"], "independent_service_controller_refreshed")
+            original = Path(updater.__file__).resolve().with_name("macos_service_git_cache.py")
+            self.assertEqual((pkg / original.name).read_bytes(), original.read_bytes())
+            reload.assert_called_once()
 
 
 if __name__ == "__main__":

@@ -115,6 +115,9 @@ def preview_authorized_remote_host_task(
     local_head = _git(checkout, "rev-parse", "HEAD").strip()
     if local_head != control_sha:
         raise HostControlSnapshotChanged("host control checkout is not current with remote HEAD")
+    result_path = f"{source.namespace}/task-results/{task_id}.json"
+    if _git(checkout, "ls-tree", control_sha, "--", result_path, limit=2048).strip():
+        raise ValueError("host task already has a published result")
     path = PurePosixPath(f"{source.namespace}/tasks/{task_id}.json")
     raw = _blob_from_snapshot(checkout, control_sha, path, limit=MAX_LOCAL_REQUEST_BYTES)
     manifest = _json_object(raw)

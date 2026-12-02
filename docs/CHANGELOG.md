@@ -1,5 +1,12 @@
 # Changelog
 
+## v4.20.16
+
+- Improve macOS Git transport recovery, bounded cache maintenance and diagnosis.
+- Preserve durable results, repository ownership and non-replay boundaries.
+- Qualification of this public candidate is pending; this is not installation evidence.
+- [Release notes](RELEASE_NOTES_V4.20.16.md).
+
 ## v4.20.14
 
 Prepare durable private project ledgers before committing macOS repository

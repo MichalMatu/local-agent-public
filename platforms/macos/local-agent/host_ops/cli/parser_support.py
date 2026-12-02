@@ -12,6 +12,7 @@ from local_agent.host_ops.capabilities.remote.ssh import (
     DEFAULT_MAX_TRANSFER_BYTES as DEFAULT_SSH_MAX_TRANSFER_BYTES,
 )
 from local_agent.host_ops.cli.browser_session_parser import add_browser_session_arguments
+from local_agent.host_ops.cli.visual_qa_parser import add_visual_qa_arguments
 
 
 def add_json_argument(parser: argparse.ArgumentParser) -> None:
@@ -119,6 +120,11 @@ def add_browser_arguments(parser: argparse.ArgumentParser) -> None:
         help="start, inspect or stop one isolated persistent Chromium CDP session",
     )
     add_browser_session_arguments(session_parser, add_json_argument)
+
+    visual_qa_parser = subparsers.add_parser(
+        "visual-qa", help="capture, compare and publish responsive UI evidence",
+    )
+    add_visual_qa_arguments(visual_qa_parser, add_json_argument)
 
     attach_parser = subparsers.add_parser(
         "attach",

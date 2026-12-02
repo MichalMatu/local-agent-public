@@ -31,32 +31,38 @@ class StoragePolicyTests(unittest.TestCase):
         process = mock.Mock(side_effect=[
             {"exit_code": 0, "output": ""},
             {"exit_code": 0, "output": "agent-control"},
+            {"exit_code": 0, "output": "a" * 40},
+            {"exit_code": 0, "output": "b" * 40},
             {"exit_code": 0, "output": "Already up to date."},
         ])
         core = SimpleNamespace(CONTROL=Path("/tmp/control"), CONTROL_BRANCH="agent-control", CONTROL_GIT_LOCK=nullcontext(), process=process)
         storage.sync_control(core)
-        self.assertEqual(process.call_count, 3)
+        self.assertEqual(process.call_count, 5)
         self.assertEqual(process.call_args_list[0].args[0], ["git", "status", "--porcelain=v1", "-z", "--untracked-files=all"])
         self.assertEqual(process.call_args_list[1].args[0], ["git", "symbolic-ref", "--quiet", "--short", "HEAD"])
-        self.assertEqual(process.call_args_list[2].args[0], ["git", *storage.bounded_control_pull_args("agent-control")])
+        self.assertEqual(process.call_args_list[4].args[0], ["git", *storage.bounded_control_pull_args("agent-control")])
 
     def test_sync_control_checks_out_when_control_branch_is_not_active(self) -> None:
         process = mock.Mock(side_effect=[
             {"exit_code": 0, "output": ""},
             {"exit_code": 0, "output": "main"},
             {"exit_code": 0, "output": ""},
+            {"exit_code": 0, "output": "a" * 40},
+            {"exit_code": 0, "output": "b" * 40},
             {"exit_code": 0, "output": "Already up to date."},
         ])
         core = SimpleNamespace(CONTROL=Path("/tmp/control"), CONTROL_BRANCH="agent-control", CONTROL_GIT_LOCK=nullcontext(), process=process)
         storage.sync_control(core)
-        self.assertEqual(process.call_count, 4)
+        self.assertEqual(process.call_count, 6)
         self.assertEqual(process.call_args_list[2].args, (["git", "checkout", "agent-control"], Path("/tmp/control")))
-        self.assertEqual(process.call_args_list[3].args[0], ["git", *storage.bounded_control_pull_args("agent-control")])
+        self.assertEqual(process.call_args_list[5].args[0], ["git", *storage.bounded_control_pull_args("agent-control")])
 
     def test_host_sync_does_not_run_legacy_gc_or_history_compaction(self) -> None:
         process = mock.Mock(side_effect=[
             {"exit_code": 0, "output": ""},
             {"exit_code": 0, "output": "agent-control"},
+            {"exit_code": 0, "output": "a" * 40},
+            {"exit_code": 0, "output": "b" * 40},
             {"exit_code": 0, "output": "Already up to date."},
         ])
         core = SimpleNamespace(
@@ -66,7 +72,7 @@ class StoragePolicyTests(unittest.TestCase):
         with mock.patch("local_agent.repository.cleanup.prune_control_runtime") as gc:
             storage.sync_control(core, tasks_dir=".agent/hosts/worker-a/tasks")
         gc.assert_not_called()
-        self.assertEqual(process.call_count, 3)
+        self.assertEqual(process.call_count, 5)
 
     def test_selected_host_mailbox_must_be_canonical_before_recovery(self) -> None:
         for path in (
@@ -86,6 +92,8 @@ class StoragePolicyTests(unittest.TestCase):
             {"exit_code": 0, "output": ""},
             {"exit_code": 0, "output": ""},
             {"exit_code": 0, "output": "agent-control"},
+            {"exit_code": 0, "output": "a" * 40},
+            {"exit_code": 0, "output": "b" * 40},
             {"exit_code": 0, "output": "Already up to date."},
         ])
         core = SimpleNamespace(
@@ -120,6 +128,8 @@ class StoragePolicyTests(unittest.TestCase):
             {"exit_code": 0, "output": ""},
             {"exit_code": 0, "output": ""},
             {"exit_code": 0, "output": "agent-control"},
+            {"exit_code": 0, "output": "a" * 40},
+            {"exit_code": 0, "output": "b" * 40},
             {"exit_code": 0, "output": "Already up to date."},
         ])
         core = SimpleNamespace(
@@ -144,6 +154,8 @@ class StoragePolicyTests(unittest.TestCase):
             {"exit_code": 0, "output": ""},
             {"exit_code": 0, "output": ""},
             {"exit_code": 0, "output": "agent-control"},
+            {"exit_code": 0, "output": "a" * 40},
+            {"exit_code": 0, "output": "b" * 40},
             {"exit_code": 0, "output": "Already up to date."},
         ])
         core = SimpleNamespace(

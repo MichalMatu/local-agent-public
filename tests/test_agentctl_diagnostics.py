@@ -114,7 +114,7 @@ class AgentCtlStorageTests(unittest.TestCase):
         ), mock.patch.object(
             agentctl.storage,
             "git_bool",
-            side_effect=[True, True, True],
+            side_effect=[True, True, False],
         ), mock.patch.object(agentctl.storage, "CONTROL_HISTORY_WARNING_COMMITS", 100), mock.patch.object(
             agentctl.storage,
             "CONTROL_HISTORY_WARNING_BYTES",
@@ -135,7 +135,7 @@ class AgentCtlStorageTests(unittest.TestCase):
         ), mock.patch.object(
             agentctl.storage,
             "git_bool",
-            side_effect=[False, True, True],
+            side_effect=[True, True, True],
         ), mock.patch.object(agentctl.storage, "CONTROL_HISTORY_WARNING_COMMITS", 100), mock.patch.object(
             agentctl.storage,
             "CONTROL_HISTORY_WARNING_BYTES",
@@ -143,7 +143,7 @@ class AgentCtlStorageTests(unittest.TestCase):
         ):
             drift = agentctl._control_history(repository)
         self.assertTrue(drift["warning"])
-        self.assertFalse(drift["shallow"])
+        self.assertTrue(drift["partial_clone"])
 
 
 class AgentCtlCommandTests(unittest.TestCase):

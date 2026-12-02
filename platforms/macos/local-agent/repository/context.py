@@ -199,19 +199,12 @@ def _normalized_path_identity(path: Path) -> str:
     return unicodedata.normalize("NFC", str(resolved)).casefold()
 
 
-def _paths_overlap(first: Path, second: Path) -> bool:
-    first_identity = Path(_normalized_path_identity(first))
-    second_identity = Path(_normalized_path_identity(second))
-    if (
-        first_identity == second_identity
-        or first_identity in second_identity.parents
-        or second_identity in first_identity.parents
-    ):
-        return True
+def _workspace_inode(path: Path) -> tuple[int, int] | None:
     try:
-        return first.exists() and second.exists() and first.samefile(second)
+        metadata = path.stat()
     except OSError:
-        return False
+        return None
+    return metadata.st_dev, metadata.st_ino
 
 
 def repository_config_digest(repository: RepositoryContext) -> str:
@@ -262,7 +255,9 @@ def validate_repository_set(
     ids: dict[str, str] = {}
     remotes: dict[str, str] = {}
     bindings: dict[str, str] = {}
-    paths: dict[Path, tuple[str, str]] = {}
+    workspaces: dict[Path, tuple[str, str, Path]] = {}
+    descendants: dict[Path, tuple[str, str, Path]] = {}
+    inodes: dict[tuple[int, int], tuple[str, str, Path]] = {}
     for repository in result:
         normalized_id = repository.repository_id.casefold()
         if normalized_id in ids:
@@ -287,13 +282,29 @@ def validate_repository_set(
             ("work", repository.work),
             ("checkpoints", repository.checkpoints),
         ):
-            for previous_path, (other_id, other_field) in paths.items():
-                if _paths_overlap(path, previous_path):
-                    raise ValueError(
-                        f"workspace path collision: {repository.repository_id}.{field} "
-                        f"at {path} overlaps {other_id}.{other_field} at {previous_path}"
-                    )
-            paths[path] = (repository.repository_id, field)
+            identity = Path(_normalized_path_identity(path))
+            parents = identity.parents
+            inode = _workspace_inode(path)
+            # Observe each path once per validation, including aliases whose
+            # spelling is unrelated. Rebuild the indexes on every registry read.
+            overlap = (
+                workspaces.get(identity)
+                or descendants.get(identity)
+                or next((workspaces[parent] for parent in parents if parent in workspaces), None)
+                or (inodes.get(inode) if inode is not None else None)
+            )
+            if overlap is not None:
+                other_id, other_field, previous_path = overlap
+                raise ValueError(
+                    f"workspace path collision: {repository.repository_id}.{field} "
+                    f"at {path} overlaps {other_id}.{other_field} at {previous_path}"
+                )
+            entry = (repository.repository_id, field, path)
+            workspaces[identity] = entry
+            for parent in parents:
+                descendants.setdefault(parent, entry)
+            if inode is not None:
+                inodes[inode] = entry
     return result
 
 

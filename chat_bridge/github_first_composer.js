@@ -191,15 +191,6 @@
     dispatchComposerInput(composer, text);
   }
 
-  function clearComposer(composer, insertedText) {
-    if (!composer.isConnected || composerText(composer) !== insertedText) return;
-    try {
-      setComposerText(composer, "");
-    } catch (_error) {
-      // Remove only our exact unchanged insertion; preserve every operator edit.
-    }
-  }
-
   function findSendButton(composer) {
     const selectors = [
       "#composer-submit-button",

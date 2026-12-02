@@ -208,6 +208,31 @@ class RepositoryRegistryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "workspace path collision"):
             load_repository_registry(home=self.home, path=self.registry)
 
+    def test_parent_workspace_registered_after_descendant_is_rejected(self) -> None:
+        parent = self.home / "shared"
+        self.write([
+            {"id": "one", "repository": "owner/one", "work_dir": str(parent / "child")},
+            {"id": "two", "repository": "owner/two", "control_dir": str(parent)},
+        ])
+        with self.assertRaisesRegex(ValueError, r"two\.control.*one\.work"):
+            load_repository_registry(home=self.home, path=self.registry)
+
+    def test_workspace_inode_alias_added_between_reads_is_rejected(self) -> None:
+        shared = self.home / "shared"
+        alias = self.home / "alias"
+        shared.touch()
+        alias.touch()
+        self.write([
+            {"id": "one", "repository": "owner/one", "work_dir": str(shared)},
+            {"id": "two", "repository": "owner/two", "control_dir": str(alias)},
+        ])
+        self.assertEqual(len(load_repository_registry(home=self.home, path=self.registry)), 2)
+
+        alias.unlink()
+        alias.hardlink_to(shared)
+        with self.assertRaisesRegex(ValueError, r"two\.control.*one\.work"):
+            load_repository_registry(home=self.home, path=self.registry)
+
     def test_config_digest_changes_with_execution_configuration(self) -> None:
         root = self.home / "project"
         first = RepositoryContext(

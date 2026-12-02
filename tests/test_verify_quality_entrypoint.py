@@ -1,7 +1,10 @@
 """Verifier output stays bounded without altering invoked commands."""
 from __future__ import annotations
 
+import contextlib
+import io
 import os
+from pathlib import Path
 import tempfile
 import unittest
 from unittest import mock
@@ -108,6 +111,62 @@ class VerifyPresentationTests(unittest.TestCase):
         self.assertEqual(run.call_args.kwargs["cwd"], verify.ROOT)
         self.assertTrue(run.call_args.kwargs["check"])
 
+    def test_lab_runs_each_selected_suite_in_a_disposable_home(self) -> None:
+        original = {
+            "HOME": "/service-home",
+            "LOCAL_AGENT_MACOS_ADMISSION_REQUIRED": "1",
+            "LOCAL_AGENT_LEASE_FDS": "3",
+            "LOCAL_AGENT_LEASE_KEYS_DIGEST": "digest",
+            "LOCAL_AGENT_RESOURCE_LEASE_FDS": "4",
+            "GIT_DIR": "/service/control/.git",
+            "GIT_WORK_TREE": "/service/control",
+            "GIT_CONFIG_GLOBAL": "/service-home/.gitconfig",
+            "PYTHONPATH": "/service/source",
+            "XDG_CONFIG_HOME": "/service-home/config",
+            "PATH": os.defpath,
+        }
+        homes = []
+        commands = []
+
+        def observe(_label, command, *, environment):
+            home = Path(environment["HOME"])
+            self.assertTrue(home.is_dir())
+            self.assertEqual(home.stat().st_mode & 0o077, 0)
+            self.assertEqual(environment["GIT_CONFIG_GLOBAL"], str(home / ".gitconfig"))
+            self.assertEqual(environment["XDG_CONFIG_HOME"], str(home / ".config"))
+            self.assertEqual(environment["PATH"], original["PATH"])
+            for name in original.keys() - {"HOME", "PATH", "GIT_CONFIG_GLOBAL", "XDG_CONFIG_HOME"}:
+                self.assertNotIn(name, environment)
+            homes.append(home)
+            commands.append(command)
+
+        with mock.patch.dict(os.environ, original, clear=True), \
+             mock.patch.object(verify, "_run", side_effect=observe):
+            verify.run_lab(["transport", "workspace", "transport"])
+            self.assertEqual(dict(os.environ), original)
+
+        self.assertEqual(commands[0][1:], ["scripts/handoff.py", "--check-source"])
+        self.assertEqual(commands[1][4:], list(verify.LAB_SUITES["transport"]))
+        self.assertEqual(commands[2][4:], list(verify.LAB_SUITES["workspace"]))
+        self.assertEqual(len(homes), 3)
+        self.assertEqual(len(set(homes)), 3)
+        self.assertTrue(all(not home.exists() for home in homes))
+
+    def test_lab_does_not_launch_tests_after_source_check_fails(self) -> None:
+        with mock.patch.object(verify, "_run", side_effect=SystemExit(1)) as run:
+            with self.assertRaises(SystemExit):
+                verify.run_lab(["rollout"])
+        run.assert_called_once()
+
+    def test_suite_selection_requires_the_lab_profile(self) -> None:
+        self.assertEqual(verify.parse_args([
+            "--profile", "lab", "--suite", "workspace", "--suite", "rollout",
+        ]).suite, ["workspace", "rollout"])
+        for args in (["--profile", "lab"], ["--suite", "workspace"],
+                     ["--profile", "lab", "--suite", "rollout", "--only", "tests"]):
+            with self.subTest(args=args), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    verify.parse_args(args)
 
 if __name__ == "__main__":
     unittest.main()

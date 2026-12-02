@@ -27,6 +27,7 @@ from local_agent.supervisor import policy as supervisor_policy
 from local_agent.supervisor import scheduling
 from local_agent.supervisor.polling import LivePollingPreferences
 from local_agent.supervisor.macos_release_admission import (
+    FROZEN,
     MacReleaseAdmissionBlocked,
     macos_task_admission,
 )
@@ -330,10 +331,8 @@ def reap_workers(
             return_code = slot.proc.poll()
             if return_code is None:
                 continue
-
         if return_code is None:
             continue
-
         unregister_process(slot.proc)
         del running[repository_id]
         completed[repository_id] = return_code
@@ -372,6 +371,8 @@ def reap_workers(
             schedule.last_activity_at = completed_at
             schedule.retry_not_before = 0.0
             log(f"TASK DONE repository={repository_id}")
+            if repository_id.startswith("@host:") and return_code == host_remote_worker.HOST_WORKER_PUBLISHED:
+                del schedules[repository_id]
         elif return_code == serial_worker.WORKER_IDLE:
             schedule.retry_not_before = 0.0
         elif return_code == serial_worker.WORKER_BUSY:
@@ -623,7 +624,7 @@ def probe_control_request(
             if isinstance(repository, host_supervisor_control.HostControlSource)
             else serial_worker.repository_execution_lease(repository)
         )
-        with lease:
+        with macos_task_admission(agentd.STATE_DIR), lease:
             supervisor_control.bind_supervisor_control(
                 repository,
                 daemon_version=PARALLEL_DAEMON_VERSION,
@@ -656,6 +657,8 @@ def probe_control_request(
             return ControlProbeResult.CLEAR
     except ExecutionLeaseBusy:
         return ControlProbeResult.LEASE_BUSY
+    except MacReleaseAdmissionBlocked:
+        return ControlProbeResult.DEFERRED
     except Exception as exc:
         log(
             f"supervisor control probe degraded repository={repository.repository_id}: "
@@ -692,7 +695,7 @@ def service_control(
             supervisor_control_leases(repositories, control_source=host_source)
             if host_source is not None else supervisor_control_leases(repositories)
         )
-        with leases:
+        with macos_task_admission(agentd.STATE_DIR), leases:
             supervisor_control.bind_supervisor_control(
                 control_repository,
                 daemon_version=PARALLEL_DAEMON_VERSION,
@@ -743,7 +746,7 @@ def service_control(
                 **status_fields,
             )
         return True
-    except ExecutionLeaseBusy:
+    except (ExecutionLeaseBusy, MacReleaseAdmissionBlocked):
         return False
     except Exception as exc:
         log(
@@ -785,7 +788,7 @@ def service_operator_result_publication(
             supervisor_control_leases(repositories, control_source=host_source)
             if host_source is not None else supervisor_control_leases(repositories)
         )
-        with leases:
+        with macos_task_admission(agentd.STATE_DIR), leases:
             supervisor_control.bind_supervisor_control(
                 control_repository,
                 daemon_version=PARALLEL_DAEMON_VERSION,
@@ -806,7 +809,7 @@ def service_operator_result_publication(
                     f"{type(exc).__name__}: {exc}"
                 )
         return True
-    except ExecutionLeaseBusy:
+    except (ExecutionLeaseBusy, MacReleaseAdmissionBlocked):
         return False
     except Exception as exc:
         log(
@@ -1079,32 +1082,29 @@ def main() -> int:
                 )
                 last_control_at = None
 
-            host_enabled = host_supervisor_control.load_host_control_source(
-                agentd.STATE_DIR / "supervisor-control.json",
-            ) is not None
-            repositories = load_repository_registry(path=args.registry, allow_empty=host_enabled)
+            if os.path.lexists(agentd.STATE_DIR / FROZEN):
+                if args.once and not running and operator_campaign is None:
+                    return 75
+                publish_local_supervisor_status(running, max_workers=max_workers)
+                time.sleep(1.0)
+                continue
+
+            configured = host_supervisor_control.load_host_control_source(
+                agentd.STATE_DIR / "supervisor-control.json")
+            repositories = load_repository_registry(path=args.registry, allow_empty=configured is not None)
             project_paths = tuple(
                 path for item in repositories
                 for path in (item.control, item.work, item.checkpoints)
             )
-            if host_enabled:
-                configured = host_supervisor_control.load_host_control_source(
-                    agentd.STATE_DIR / "supervisor-control.json",
+            current_control = configured
+            if configured is not None and (
+                configured != last_verified_host_source or project_paths != last_verified_project_paths
+            ):
+                current_control = host_supervisor_control.selected_host_control_source(
+                    repositories, state_dir=agentd.STATE_DIR, production_checkout=agentd.SELF_REPO,
                 )
-                if (configured is not None and configured == last_verified_host_source
-                        and project_paths == last_verified_project_paths):
-                    current_control = configured
-                else:
-                    current_control = host_supervisor_control.selected_host_control_source(
-                        repositories, state_dir=agentd.STATE_DIR,
-                        production_checkout=agentd.SELF_REPO,
-                    )
-                    last_verified_host_source = current_control
-                    last_verified_project_paths = project_paths
-            else:
-                current_control = None
-                last_verified_host_source = None
-                last_verified_project_paths = project_paths
+            last_verified_host_source = current_control
+            last_verified_project_paths = project_paths
             if not repositories and current_control is None:
                 if args.once and not running:
                     return 2
@@ -1361,9 +1361,9 @@ def main() -> int:
             # Host Ops gets the next available shared worker slot before
             # ordinary project polling. Running projects are never preempted;
             # an explicit priority_repository still runs ahead of Host Ops.
-            # Host intake is separate; each worker revalidates exact Git bytes.
+            # Do not scan a full pool; each admitted worker revalidates exact Git bytes.
             host_poll_now = time.monotonic()
-            if (current_control is not None
+            if (current_control is not None and len(running) < max_workers
                     and (last_host_task_poll_at is None
                          or host_poll_now - last_host_task_poll_at >= polling.host(host_poll_now))):
                 last_host_task_poll_at = host_poll_now

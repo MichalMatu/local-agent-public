@@ -122,6 +122,21 @@ class StandaloneHostTaskTests(unittest.TestCase):
         self.assertIsNone(self.execute())
         self.assertEqual((self.cwd / "counter.txt").read_text(), "x")
 
+    def test_retired_id_cannot_replay_even_without_original_claim(self) -> None:
+        task = self.task(command="touch should-not-exist")
+        self.queue(task)
+        retired = self.base / "retired-results"
+        retired.mkdir(mode=0o700)
+        host_tasks._durable_private_result(retired / "host-example.json", {
+            "version": 1, "id": "host-example", "status": "done",
+            "target_host_id": self.source.host_id,
+            "target_installation_id": self.source.installation_id,
+            "task_digest": host_tasks.task_digest(task), "result_oid": "a"*40,
+        })
+        self.assertIsNone(self.execute())
+        self.assertFalse((self.cwd / "should-not-exist").exists())
+        self.assertFalse((self.base / "claims/host-example.json").exists())
+
     def test_host_ops_nested_command_uses_host_leases_and_never_replays(self) -> None:
         source = str(Path(__file__).resolve().parents[1])  # checkout root, import bridge
         program = (

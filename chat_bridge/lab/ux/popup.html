@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Chat Bridge</title>
+<link rel="stylesheet" href="popup.css">
+</head>
+<body>
+<header class="header"><div class="brand"><span class="mark" aria-hidden="true">↗</span><div><h1>Chat Bridge</h1><p>Local Agent</p></div></div><div class="header-tools"><span id="connection" class="connection">Checking…</span><label class="master"><input id="master" type="checkbox" disabled> <span id="masterLabel">Master</span></label></div></header>
+<nav aria-label="Main navigation">
+<button type="button" data-view="chats" aria-current="page">Chats <span id="chatCount">0</span></button>
+<button type="button" data-view="agent">Agent</button>
+<button type="button" data-view="lab">LAB</button>
+</nav>
+<main>
+<section id="chats" aria-labelledby="chatsTitle">
+<div class="section-head"><div><h2 id="chatsTitle">Your chats</h2></div><button id="add" class="primary" type="button" disabled>+ Add current</button></div>
+<div id="chatList" class="stack"></div>
+<p id="empty" class="empty" hidden>No saved chats.</p>
+</section>
+<section id="agent" aria-labelledby="agentTitle" hidden>
+<div class="section-head"><div><h2 id="agentTitle">Local Agent</h2><p>Delegation and pairing</p></div></div>
+<div class="result stack"><h3>Connection</h3><p id="agentStatus">Checking…</p><button id="connect" class="primary" type="button">Connect to Local Agent</button><p id="pairingCode" role="status"></p><button id="useParent" type="button">Use current chat as parent</button></div>
+<details class="result"><summary>Pairing / transport details</summary><div class="stack"><p id="diagnostics"></p><label>Manual pairing key<input id="pairingKey" type="password" autocomplete="off"></label><button id="pair" type="button">Save pairing key</button></div></details>
+<details class="result"><summary>Default settings for new chats</summary><form id="defaultsForm" class="stack"><label>Interval (min)<input id="defaultInterval" type="number" min="2" max="1440" required></label><label>Wake prompt<textarea id="defaultPrompt" rows="3" maxlength="1200" required></textarea></label><button type="submit">Save defaults</button></form></details>
+</section>
+<section id="lab" aria-labelledby="labTitle" hidden>
+<div class="section-head"><div><h2 id="labTitle">LAB</h2><p>Automatic LAB commands in the active chat</p></div><div class="actions"><button id="labRefresh" type="button">Refresh</button><button id="labSend" type="button" class="primary" disabled title="Send a fresh report to the active chat; replaces unsent text">Send report</button></div></div>
+<div class="actions lab-actions"><button type="button" data-lab="status" aria-pressed="true">STATUS</button><button type="button" data-lab="debug" aria-pressed="false">DEBUG</button><button type="button" data-lab="chats" aria-pressed="false">CHATS</button><button type="button" data-lab="settings" aria-pressed="false">SETTINGS</button><button type="button" data-lab="capabilities" aria-pressed="false">CAPABILITIES</button><button type="button" data-lab="dom" aria-pressed="false">DOM</button><button type="button" data-lab="help" aria-pressed="false">HELP</button><button type="button" data-lab="worker" aria-pressed="false">WORKER</button><button type="button" data-lab="console" aria-pressed="false">CONSOLE</button><button type="button" data-lab="inspect" aria-pressed="false">INSPECT</button><button type="button" data-lab="network" aria-pressed="false">NETWORK</button><button type="button" data-lab="storage" aria-pressed="false">STORAGE</button><button type="button" data-lab="trace" aria-pressed="false">TRACE</button></div>
+<pre id="labOutput" class="result lab-output" aria-live="polite">Loading…</pre>
+</section>
+</main>
+<footer><p id="feedback" role="status" aria-live="polite"></p><span id="version">UX candidate</span></footer>
+<template id="cardTemplate"><article class="card"><div class="card-head"><div class="title-wrap"><h3 data-field="title"></h3><p data-field="detail"></p></div><span data-field="state" class="state"></span></div><p data-field="next" class="next"></p><p data-field="manual-result" class="manual-result" role="status" hidden></p><div class="actions card-actions"><button data-action="toggle" class="primary" type="button"></button><button data-action="open" type="button">Open</button><button data-action="run" type="button">Run now</button><button data-action="test" type="button" title="Send LAB TEST - odpowiedz OK once; replaces unsent text">Test</button><button data-action="remove" type="button" class="danger">Remove</button></div><details><summary>Settings</summary><form class="stack settings"><label>Every (minutes)<input name="intervalMinutes" type="number" min="2" max="1440" step="1" required></label><label>Wake prompt<textarea name="prompt" rows="3" maxlength="1200" required></textarea></label><label class="check-row"><input name="reopen" type="checkbox"> Reopen closed chat automatically</label><div class="actions"><button type="submit">Save changes</button></div></form></details></article></template>
+<script src="client.js"></script><script src="presentation.js"></script><script src="view.js"></script>
+</body>
+</html>

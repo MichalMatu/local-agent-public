@@ -9,6 +9,15 @@ importScripts(
   "worker_github_first_urls.js",
   "worker_spawn.js",
   "worker_github_first_local_bridge.js",
-  "auto_wake.js",
+  "lab/multichat/registry.js",
+  "lab/multichat/scheduler.js",
+  "mvp/tab_adapter.js",
+  "mvp/diagnostics/report.js",
+  "mvp/diagnostics/service.js",
+  "mvp/diagnostics/feedback.js",
+  "mvp/diagnostics/listener.js",
+  "mvp/diagnostics/tab_reader.js",
+  "mvp/diagnostics/runtime_probe.js",
+  "mvp/controller.js",
   "worker_github_first_events.js"
 );

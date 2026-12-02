@@ -52,7 +52,7 @@ class SignedTagTests(unittest.TestCase):
             self.assertEqual(result["reason"], "source_head_mismatch")
 
     def test_valid_signature_and_pinned_target_pass_verifier(self) -> None:
-        root = Path("/tmp/source")
+        root = Path("/tmp/source").resolve()
         sha = "b" * 40
         def probe(_root, *args):
             if args == ("rev-parse", "--show-toplevel"):

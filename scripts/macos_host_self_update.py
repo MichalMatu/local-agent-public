@@ -528,7 +528,7 @@ def watch(home: Path) -> dict:
         # A malformed task/project mailbox must not suppress service diagnosis.
         def service_tick() -> None:
             try:
-                results["service"] = service.poll(home)
+                results["service"] = service.poll(home, repair_cache=True)
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
                 results["service"] = {"status": "degraded", "error": f"{type(exc).__name__}: {exc}"}
 
@@ -633,6 +633,7 @@ def bootstrap(home: Path) -> dict:
         ("macos_host_self_update.py", source.read_bytes()),
         ("macos_cli_polling_rollout.py", sibling.read_bytes()),
         ("macos_host_service.py", source.with_name("macos_host_service.py").read_bytes()),
+        ("macos_service_git_cache.py", source.with_name("macos_service_git_cache.py").read_bytes()),
     ):
         target = package / name
         descriptor = os.open(
@@ -711,7 +712,10 @@ def refresh(home: Path) -> dict:
     with (root / "watch.lock").open("r+") as lease:
         fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
         saved = {}
-        for name in ("macos_host_self_update.py", "macos_host_service.py", "macos_cli_polling_rollout.py"):
+        for name in (
+            "macos_host_self_update.py", "macos_host_service.py",
+            "macos_cli_polling_rollout.py", "macos_service_git_cache.py",
+        ):
             target = root / "scripts" / name
             saved[name] = _private_file(target, max_bytes=131072) if target.exists() else None
         incoming = {name: (source / "scripts" / name).read_bytes() for name in saved}

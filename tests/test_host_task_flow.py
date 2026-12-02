@@ -41,6 +41,8 @@ class SubmitHostCommandTests(unittest.TestCase):
                 return local
             if args[0] == "ls-remote":
                 return remote + "\trefs/heads/agent-control"
+            if args[0] == "ls-tree":
+                return ""
             raise AssertionError(args)
         published = {
             "status": "published", "task_id": "one",
@@ -152,6 +154,37 @@ class SubmitHostCommandTests(unittest.TestCase):
         self.assertEqual(read.call_args.kwargs["expected_control_sha"], "b" * 40)
         self.assertEqual(read.call_args.kwargs["expected_task_digest"],
                          task_digest(self.task))
+
+    def test_status_reads_compact_result_without_original_request(self) -> None:
+        receipt = {
+            "version": 2, "id": "one", "status": "done",
+            "target_host_id": self.source.host_id,
+            "target_installation_id": self.source.installation_id,
+            "task_digest": task_digest(self.task), "result_oid": "c"*40,
+        }
+        with (
+            mock.patch.object(flow, "load_private_host_producer", return_value=self.source),
+            mock.patch.object(flow, "_fresh_private_head", return_value=("b"*40, True)),
+            mock.patch.object(flow, "_blob_from_snapshot",
+                              side_effect=[ValueError("missing task"), json.dumps(receipt)]),
+            mock.patch.object(flow, "_git", return_value=""),
+            mock.patch.object(flow, "read_host_command_result",
+                              return_value={"status": "verified_retired_snapshot"}) as read,
+        ):
+            result = flow.current_host_command_result(self.profile, "one")
+        self.assertFalse(result["original_request_available"])
+        self.assertEqual(read.call_args.kwargs["expected_task_digest"], task_digest(self.task))
+
+    def test_existing_compact_result_refuses_submission_before_staging(self) -> None:
+        with (
+            mock.patch.object(flow, "load_private_host_producer", return_value=self.source),
+            mock.patch.object(flow, "_fresh_private_head", return_value=("b"*40, True)),
+            mock.patch.object(flow, "_git", return_value="100644 blob old-result"),
+            mock.patch.object(flow, "stage_host_command") as stage,
+        ):
+            with self.assertRaisesRegex(ValueError, "already exists"):
+                flow.submit_host_command(self.profile, self.task)
+            stage.assert_not_called()
 
     def test_status_wrong_installation_rejected_before_result_read(self) -> None:
         invalid = {**self.task,

@@ -65,7 +65,7 @@ class RepositoryAdminTests(unittest.TestCase):
             with mock.patch.object(admin, "run_git", return_value=result):
                 admin.validate_checkout(repo.control, repo, "control")
 
-    def test_control_clone_is_shallow_partial_sparse_and_tagless(self) -> None:
+    def test_control_clone_is_shallow_full_blob_sparse_and_tagless(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = repository(Path(tmp))
             with mock.patch.object(
@@ -80,7 +80,6 @@ class RepositoryAdminTests(unittest.TestCase):
                     single_branch=True,
                     label="control",
                     shallow_depth=storage.CONTROL_HISTORY_DEPTH,
-                    partial_clone=True,
                     sparse_paths=storage.CONTROL_SPARSE_PATHS,
                     no_tags=True,
                 )
@@ -96,7 +95,6 @@ class RepositoryAdminTests(unittest.TestCase):
                     "--single-branch",
                     "--depth",
                     "256",
-                    "--filter=blob:none",
                     "--sparse",
                     "--no-tags",
                     "https://github.com/owner/project-a.git",
@@ -133,7 +131,7 @@ class RepositoryAdminTests(unittest.TestCase):
             control_call = clone.call_args_list[0].kwargs
             self.assertTrue(control_call["single_branch"])
             self.assertEqual(control_call["shallow_depth"], storage.CONTROL_HISTORY_DEPTH)
-            self.assertTrue(control_call["partial_clone"])
+            self.assertNotIn("partial_clone", control_call)
             self.assertEqual(control_call["sparse_paths"], storage.CONTROL_SPARSE_PATHS)
             self.assertTrue(control_call["no_tags"])
             self.assertFalse(clone.call_args_list[1].kwargs["single_branch"])
@@ -165,7 +163,7 @@ class RepositoryAdminTests(unittest.TestCase):
             self.assertTrue(control_call["single_branch"])
             self.assertEqual(control_call["branch"], "main")
             self.assertEqual(control_call["shallow_depth"], 1)
-            self.assertTrue(control_call["partial_clone"])
+            self.assertNotIn("partial_clone", control_call)
             self.assertEqual(control_call["sparse_paths"], storage.CONTROL_SPARSE_PATHS)
             self.assertTrue(control_call["no_tags"])
 

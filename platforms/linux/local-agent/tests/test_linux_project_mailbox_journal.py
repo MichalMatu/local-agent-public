@@ -257,6 +257,19 @@ class ProjectMailboxJournalTests(unittest.TestCase):
         self.assertEqual(json.loads(result)["status"], "unknown")
         self.assertEqual(self.journal.recover_unknown(fence=observed.append), 0)
 
+    def test_oversized_project_result_is_not_read_or_replaced(self):
+        digest = hashlib.sha256(b"task").hexdigest()
+        self.journal.claim("job1", digest)
+        self.journal.record_result("job1", digest, {"status": "done"})
+        result = self.journal._result_path("job1")
+        with result.open("wb") as stream:
+            stream.truncate(1024 * 1024 + 1)
+        with self.assertRaisesRegex(ValueError, "oversized"):
+            self.journal.verified_results()
+        with self.assertRaisesRegex(ValueError, "invalid project result"):
+            self.journal.record_result("job1", digest, {"status": "done"})
+        self.assertEqual(result.stat().st_size, 1024 * 1024 + 1)
+
     def test_spool_symlinks_corruption_and_private_dir_are_rejected(self):
         digest = hashlib.sha256(b"task").hexdigest()
         self.journal.claim("job1", digest)

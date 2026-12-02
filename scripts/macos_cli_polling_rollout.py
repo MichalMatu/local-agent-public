@@ -509,7 +509,8 @@ def _queue_idle(state: Path) -> bool:
     stamp = datetime.fromisoformat(status["updated_at"])
     if stamp.tzinfo is None or abs((datetime.now(timezone.utc) - stamp).total_seconds()) > 100:
         return False
-    if status.get("current_task_id") is not None or status.get("active_repository_ids"):
+    if (status.get("current_task_id") is not None or status.get("active_repository_ids")
+            or status.get("active_host_task_ids") or status.get("active_worker_count")):
         return False
     registry = _json(state / "repositories.json")
     entries = registry.get("repositories")
@@ -548,7 +549,7 @@ def _queue_idle(state: Path) -> bool:
     return True
 
 
-def _execution_fence(home: Path, state: Path, source: Path) -> ExitStack:
+def _execution_fence(home: Path, state: Path, source: Path, *, wait_seconds: float = 0) -> ExitStack:
     """Fence registered and historical descendants before a live cutover.
 
     Only a validated prepared candidate reaches this import. Rollback of an
@@ -556,19 +557,13 @@ def _execution_fence(home: Path, state: Path, source: Path) -> ExitStack:
     """
     sys.path.insert(0, str(source))
     try:
-        from scripts.macos_host_service import _registered_leases, _lease
-        paths = set(_registered_leases(home, source))
-        paths.update((state / "locks/repositories").glob("*.lock"))
-        if len(paths) > 4096:
-            raise CutoverBlocked("unbounded execution lease inventory")
-        leases = ExitStack()
-        try:
-            for path in sorted(paths):
-                _lease(leases, path, create=True)
-        except BaseException:
-            leases.close()
-            raise
-        return leases
+        from scripts.macos_host_service import ExecutionFenceCapacityError, _hold_execution_fence
+        with ExitStack() as leases:
+            try:
+                _hold_execution_fence(leases, home, state, source, wait_seconds=wait_seconds)
+            except ExecutionFenceCapacityError as exc:
+                raise CutoverBlocked(str(exc)) from exc
+            return leases.pop_all()
     finally:
         sys.path.pop(0)
 
@@ -758,7 +753,7 @@ def watch(home: Path, *, health_timeout_seconds: int = 95) -> dict:
         if not _queue_idle(state):
             return {"state": "prepared", "waiting_for_safe_drain": True}
         try:
-            execution = _execution_fence(home, state, candidate_dir)
+            execution = _execution_fence(home, state, candidate_dir, wait_seconds=5)
         except BlockingIOError:
             return {"state": "prepared", "waiting_for_execution_leases": True}
         if _generation(target, baseline, candidate) != "baseline":
@@ -819,7 +814,11 @@ def main(argv: list[str] | None = None) -> int:
     if opts.base_sha is not None:
         _configure_pinned_release(opts.base_sha, opts.candidate_sha)
     actions = {"prepare": prepare, "arm": arm, "watch": watch, "retire": retire}
-    result = actions[opts.action](opts.home)
+    try:
+        result = actions[opts.action](opts.home)
+    except CutoverBlocked as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
     if not result.get("idempotent"):
         print(json.dumps(result, sort_keys=True))
     return 0

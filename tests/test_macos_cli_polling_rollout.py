@@ -6,8 +6,11 @@ from contextlib import ExitStack
 import fcntl
 import hashlib
 import json
+import os
 from pathlib import Path
 import plistlib
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -360,8 +363,11 @@ class ExternalMacReleaseControllerTests(unittest.TestCase):
         pending.unlink()
         self.assertTrue(cutover._queue_idle(self.state))
         status = json.loads((self.state / "status.json").read_text())
-        (self.state / "status.json").write_text(json.dumps({**status, "active_repository_ids": ["example-project"]}))
-        self.assertFalse(cutover._queue_idle(self.state))
+        for active in ({"active_repository_ids": ["example-project"]},
+                       {"active_host_task_ids": ["host-task"]}, {"active_worker_count": 1}):
+            with self.subTest(active=active):
+                (self.state / "status.json").write_text(json.dumps({**status, **active}))
+                self.assertFalse(cutover._queue_idle(self.state))
         (self.state / "status.json").write_text(json.dumps(status))
 
     def test_release_drain_allows_host_only_and_more_than_64_projects(self) -> None:
@@ -435,7 +441,6 @@ class ExternalMacReleaseControllerTests(unittest.TestCase):
             "self_revision": cutover.CANDIDATE_SHA, "state": "idle",
             "updated_at": datetime.now(timezone.utc).isoformat(),
         }))
-        import os
         fd = os.open(self.state / "fake-freeze-lock", os.O_CREAT | os.O_RDWR, 0o600)
         with (mock.patch.object(cutover, "_queue_idle", return_value=True),
               mock.patch.object(cutover, "_freeze", return_value=fd),
@@ -623,6 +628,83 @@ class StagedSourceOriginTests(unittest.TestCase):
 
 
 class ReleaseExecutionFenceTests(unittest.TestCase):
+    def test_native_descriptor_budget_holds_all_historical_leases(self):
+        with tempfile.TemporaryDirectory(prefix="release-fd-budget-") as tmp:
+            root = Path(tmp)
+            for name, count in (("repositories", 88), ("machine-resources", 220)):
+                directory = root / "locks" / name
+                directory.mkdir(parents=True)
+                for index in range(count):
+                    (directory / f"{index:064x}.lock").touch(mode=0o600)
+            program = """
+import fcntl, os, resource, sys
+from pathlib import Path
+from unittest import mock
+from scripts import macos_cli_polling_rollout as cutover, macos_host_service as service
+
+root = Path(sys.argv[1])
+hard = int(sys.argv[2]) if sys.argv[2] else resource.getrlimit(resource.RLIMIT_NOFILE)[1]
+resource.setrlimit(resource.RLIMIT_NOFILE, (256, hard))
+resources = list((root / 'locks/machine-resources').iterdir())
+with mock.patch.object(service, '_registered_leases', return_value=resources):
+    if hard == 256:
+        try:
+            cutover._execution_fence(root, root, root)
+        except cutover.CutoverBlocked as exc:
+            assert 'hard limit is 256' in str(exc)
+        else:
+            raise AssertionError('fenced despite inadequate hard descriptor limit')
+    else:
+        probe = os.open(resources[-1], os.O_RDWR)
+        with cutover._execution_fence(root, root, root):
+            soft, current_hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+            assert soft >= 308 and current_hard == hard
+            try:
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                pass
+            else:
+                raise AssertionError('historical lease was not held')
+        fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        os.close(probe)
+"""
+            if sys.platform not in ("darwin", "linux"):
+                self.skipTest("requires a native flock and RLIMIT_NOFILE")
+            for hard_limit in ("", "256"):
+                with self.subTest(hard_limit=hard_limit):
+                    result = subprocess.run(
+                        [sys.executable, "-B", "-c", program, str(root), hard_limit],
+                        capture_output=True, text=True, timeout=15, check=False,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_transient_control_lease_retries_without_holding_partial_fence(self):
+        from scripts import macos_host_service as service
+
+        with tempfile.TemporaryDirectory(prefix="release-control-fence-") as tmp:
+            root = Path(tmp)
+            older, busy = root / "a.lock", root / "b.lock"
+            older.touch(mode=0o600)
+            busy.touch(mode=0o600)
+            with older.open("r+") as first, busy.open("r+") as control:
+                fcntl.flock(control, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+                def finish_control(_delay):
+                    fcntl.flock(first, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(first, fcntl.LOCK_UN)
+                    fcntl.flock(control, fcntl.LOCK_UN)
+
+                with (
+                    mock.patch.object(service, "_registered_leases", return_value=[older, busy]) as inventory,
+                    mock.patch.object(service.time, "sleep", side_effect=finish_control) as wait,
+                    cutover._execution_fence(root, root, root, wait_seconds=1),
+                ):
+                    inventory.assert_called_once()
+                    wait.assert_called_once()
+                    for handle in (first, control):
+                        with self.assertRaises(BlockingIOError):
+                            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
     def test_project_free_host_descendant_shared_machine_lease_blocks_cutover(self):
         from scripts import macos_host_service as service
 

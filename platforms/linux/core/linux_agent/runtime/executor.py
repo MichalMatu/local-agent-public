@@ -9,6 +9,7 @@ from typing import Any, Callable
 
 from linux_agent.foundation.process import (
     BoundedTextBuffer,
+    POST_EXIT_OUTPUT_DRAIN_SECONDS,
     spawn_shell,
     start_output_pump,
     terminate_remaining_process_group,
@@ -131,10 +132,14 @@ class RuntimeExecutor:
         memory_sample_interval: float = MEMORY_SAMPLE_INTERVAL,
         task_validator: Callable[[dict[str, Any]], None] = validate_task,
         interruption: threading.Event | None = None,
+        raw_service_log: bool = False,
     ) -> None:
         self.core = core_module
         self._task_validator = task_validator
         self._interruption = interruption
+        # Termux-only opt-in: record exact commands and all stdout/stderr
+        # to the private service log. Other Linux hosts remain unchanged.
+        self._raw_service_log = raw_service_log
         self._rss_sampler = rss_sampler
         self._memory_sample_interval = max(0.05, float(memory_sample_interval))
         self._active_process: subprocess.Popen[str] | None = None
@@ -216,6 +221,8 @@ class RuntimeExecutor:
         memory_limited = False
         background_process_leak = False
         direct_process_finished = False
+        output_drain_deadline: float | None = None
+        output_drain_incomplete = False
         command_failure_reason: str | None = None
         current_rss_mb: float | None = None
         peak_rss_mb: float | None = None
@@ -273,7 +280,10 @@ class RuntimeExecutor:
             command,
             {"name": stage.get("stage_name", "")},
         )
-        self.core.log(f"exec: {command_descriptor}")
+        if self._raw_service_log:
+            print("[linux-agent] exec: " + command, flush=True)
+        else:
+            self.core.log(f"exec: {command_descriptor}")
         proc = spawn_shell(command, cwd=self.core.WORK, env=self.core.ENV)
         process_group = proc.pid
         with self._active_lock:
@@ -345,7 +355,8 @@ class RuntimeExecutor:
                         proc,
                         self.core.log,
                     )
-                    if background_process_leak:
+                    output_drain_deadline = time.monotonic() + POST_EXIT_OUTPUT_DRAIN_SECONDS
+                    if background_process_leak and not (timed_out or idle_timed_out or memory_limited):
                         command_failure_reason = (
                             "verification_background_process_leak"
                             if phase == "verification"
@@ -435,7 +446,11 @@ class RuntimeExecutor:
                             )
                         captured_output_chars += len(item)
                         failure_tail.append(item)
-                        if output_policy == "stream":
+                        if self._raw_service_log:
+                            # Raw byte-for-byte command text as decoded by the
+                            # existing output pump; do not collapse diffs.
+                            print(f"[CMD] {item}", end="", flush=True)
+                        elif output_policy == "stream":
                             live_output.emit(item)
                         elif marker is not None:
                             message = marker.get("message") or marker.get("stage_name") or "progress"
@@ -478,6 +493,17 @@ class RuntimeExecutor:
 
                 if direct_process_finished and reader_done:
                     break
+                if output_drain_deadline is not None and time.monotonic() >= output_drain_deadline:
+                    background_process_leak = output_drain_incomplete = True
+                    if not (timed_out or idle_timed_out or memory_limited):
+                        command_failure_reason = (
+                            "verification_background_process_leak"
+                            if phase == "verification"
+                            else "command_background_process_leak"
+                        )
+                        self._last_failure_reason = command_failure_reason
+                    self.core.log("stdout EOF not observed within post-exit drain grace")
+                    break
         finally:
             if proc.poll() is None:
                 self.core.kill_process_group(proc)
@@ -496,7 +522,7 @@ class RuntimeExecutor:
         elif background_process_leak:
             exit_code = 126
         elapsed = time.monotonic() - started
-        if output_policy == "summary":
+        if output_policy == "summary" and not self._raw_service_log:
             if exit_code == 0:
                 self.core.log(
                     "output summary "
@@ -530,9 +556,16 @@ class RuntimeExecutor:
         }
         if current_rss_mb is not None:
             result["current_rss_mb"] = current_rss_mb
+        if background_process_leak:
+            result["direct_exit_code"] = proc.returncode
+        if output_drain_incomplete:
+            result["post_exit_output_incomplete"] = True
         if command_failure_reason is not None:
             result["failure_reason"] = command_failure_reason
-        self.core.log(f"exec finished exit={exit_code} elapsed={elapsed:.1f}s: {command_descriptor}")
+        if self._raw_service_log:
+            print(f"[linux-agent] exec finished exit={exit_code} elapsed={elapsed:.1f}s", flush=True)
+        else:
+            self.core.log(f"exec finished exit={exit_code} elapsed={elapsed:.1f}s: {command_descriptor}")
         finished_event = {
             "event": "command_finished",
             "phase": phase,
@@ -550,6 +583,10 @@ class RuntimeExecutor:
         }
         if peak_rss_mb is not None:
             finished_event["peak_rss_mb"] = peak_rss_mb
+        if background_process_leak:
+            finished_event["direct_exit_code"] = proc.returncode
+        if output_drain_incomplete:
+            finished_event["post_exit_output_incomplete"] = True
         if command_failure_reason is not None:
             finished_event["failure_reason"] = command_failure_reason
         self._emit(finished_event)

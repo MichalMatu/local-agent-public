@@ -587,6 +587,81 @@ with (
         self.assertEqual((self.work / "effect-count.txt").read_text(), "x")
 
 
+    def test_compact_completion_readback_and_no_replay_in_real_git(self) -> None:
+        task = self.task
+        self.assertEqual(self._execute(task["id"]), "published")
+        self._git(self.producer, "pull", "-q", "--ff-only", "origin", "agent-control")
+        task_path = self.producer / self.host.namespace / "tasks" / f"{task['id']}.json"
+        result_path = self.producer / self.host.namespace / "task-results" / f"{task['id']}.json"
+        original_oid = self._git(self.producer, "hash-object", str(result_path))
+        receipt = {"version": 2, "id": task["id"], "status": "done",
+                   "target_host_id": self.identity.host_id,
+                   "target_installation_id": self.identity.installation_id,
+                   "task_digest": task_digest(task), "result_oid": original_oid}
+        task_path.unlink()
+        result_path.write_text(json.dumps(receipt))
+        self._git(self.producer, "add", "-A")
+        self._git(self.producer, "commit", "-qm", "fixture compact result")
+        self._git(self.producer, "push", "-q", "origin", "agent-control")
+        sha = self._git(self.producer, "rev-parse", "HEAD")
+        source = HostControlSource(self.identity.host_id, self.identity.installation_id, self.producer)
+        with mock.patch.object(host_remote_client, "_require_control_origin"):
+            actual = host_remote_client.read_host_command_result(
+                source, task_id=task["id"], expected_control_sha=sha,
+                expected_task_digest=task_digest(task))
+            self.assertEqual(actual["status"], "verified_retired_snapshot")
+            self.assertEqual(actual["result_oid"], original_oid)
+            self.assertTrue(actual["payload_retired"])
+            self.assertEqual(actual["result"]["status"], "done")
+            self.assertNotIn("commands", actual["result"])
+            with self.assertRaisesRegex(ValueError, "compact host completion"):
+                host_remote_client.read_host_command_result(
+                    source, task_id=task["id"], expected_control_sha=sha,
+                    expected_task_digest="b"*64)
+            host_remote_client.stage_host_command(
+                task, host_id=self.identity.host_id, installation_id=self.identity.installation_id,
+                output_root=self.producer)
+            with self.assertRaisesRegex(ValueError, "exists"):
+                host_remote_client.publish_staged_host_command(
+                    source, task_id=task["id"], expected_control_sha=sha,
+                    expected_task_digest=task_digest(task))
+        self.assertEqual((self.work / "effect-count.txt").read_text(), "x")
+        # Simulate a raw Git writer reintroducing the original task. Even a
+        # new local ledger must not treat the completed remote ID as pending.
+        self._publish_task(task, staged=True)
+        self._git(self.checkout, "pull", "-q", "--ff-only")
+        with mock.patch.object(remote_intake, "validate_host_control_checkout"):
+            with self.assertRaisesRegex(ValueError, "published result"):
+                remote_intake.preview_authorized_remote_host_task(
+                    self.host, task_id=task["id"], identity_file=self.state / "identity.json",
+                    production_checkout=self.installed, operator_checkout=self.operator,
+                    authorization="github_writers")
+        self.assertEqual((self.work / "effect-count.txt").read_text(), "x")
+
+    def test_compact_remote_completion_does_not_restore_full_result(self) -> None:
+        self.assertEqual(self._execute(self.task_id), "published")
+        self._git(self.producer, "pull", "-q", "--ff-only", "origin", "agent-control")
+        path = self.producer / self.host.namespace / "task-results" / f"{self.task_id}.json"
+        full = json.loads(path.read_text())
+        compact = {key: full[key] for key in ("id", "status", "target_host_id",
+                                             "target_installation_id", "task_digest")}
+        compact.update(version=2, result_oid=self._git(self.producer, "hash-object", str(path)))
+        def publish_compact(record):
+            path.write_text(json.dumps(record))
+            self._git(self.producer, "add", str(path.relative_to(self.producer)))
+            self._git(self.producer, "commit", "-qm", "fixture compact completion")
+            self._git(self.producer, "push", "-q", "origin", "agent-control")
+            self._git(self.checkout, "pull", "-q", "--ff-only")
+        publish_compact(compact)
+        self.assertEqual(self._execute(self.task_id), "published")
+        self.assertEqual(json.loads(path.read_text()), compact)
+        self.assertEqual(self._git(self.remote, "rev-parse", "agent-control"),
+                         self._git(self.producer, "rev-parse", "HEAD"))
+        publish_compact({**compact, "result_oid": "0"*40})
+        with self.assertRaisesRegex(ValueError, "compact remote host result"):
+            self._execute(self.task_id)
+        self.assertEqual((self.work / "effect-count.txt").read_text(), "x")
+
     def test_host_publisher_rejects_dirty_index_wrong_digest_and_stale_remote(self) -> None:
         task = self._task("remote-e2e-publish-negative")
         host_remote_client.stage_host_command(

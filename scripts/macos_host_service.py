@@ -8,6 +8,7 @@ from __future__ import annotations
 import base64
 from contextlib import ExitStack
 from datetime import datetime, timezone
+import errno
 import fcntl
 import hashlib
 import json
@@ -15,6 +16,7 @@ import os
 from pathlib import Path
 import plistlib
 import re
+import resource
 import stat
 import subprocess
 import sys
@@ -27,6 +29,12 @@ ACCEPTED = "accepted-service.json"
 TRANSACTION = "service-recovery.json"
 SERVICE_ACTIONS = frozenset({"host_diagnostics", "status", "restart", "self_update"})
 MAX_RECORD = 65536
+MAX_EXECUTION_LEASES = 4096
+EXECUTION_FENCE_FD_RESERVE = 32
+
+
+class ExecutionFenceCapacityError(RuntimeError):
+    """The controller could not hold the complete execution fence."""
 
 
 def _updater():
@@ -35,14 +43,14 @@ def _updater():
 
 
 def _run(argv: list[str], *, data: str | None = None,
-         env: dict | None = None, timeout: int = 20) -> str:
+         env: dict | None = None, timeout: int = 20, max_output: int = MAX_RECORD) -> str:
     # Git objects are size-checked before reading. Other commands have bounded
     # fixed-shape output and never execute task-provided shell text.
     result = subprocess.run(argv, input=data, capture_output=True, text=True,
                             env=env, timeout=timeout, check=False)
     if result.returncode:
         raise RuntimeError(f"service command failed: {argv[0]} exit={result.returncode}")
-    if len(result.stdout.encode()) > MAX_RECORD:
+    if len(result.stdout.encode()) > max_output:
         raise RuntimeError("oversized service command output")
     return result.stdout.strip()
 
@@ -156,9 +164,14 @@ def _registered_leases(home: Path, source: Path) -> list[Path]:
         "paths.extend(execution_lease_path(state/'locks/repositories',key) for key in host_control_lease_keys(host)) if host else None; "
         "print(json.dumps([str(p) for p in paths]))"
     )
-    paths = json.loads(_run([sys.executable, "-B", "-c", program, str(source), str(home)]))
     parent = _state(home) / "locks/repositories"
-    if (not isinstance(paths, list) or len(paths) > 4096
+    # Each JSON entry contains the escaped parent and a fixed-length lock name.
+    max_inventory_bytes = MAX_EXECUTION_LEASES * (len(json.dumps(str(parent))) + 80)
+    paths = json.loads(_run(
+        [sys.executable, "-B", "-c", program, str(source), str(home)],
+        max_output=max_inventory_bytes,
+    ))
+    if (not isinstance(paths, list) or len(paths) > MAX_EXECUTION_LEASES
             or any(not isinstance(p, str) or Path(p).parent != parent
                    or re.fullmatch(r"[a-f0-9]{64}\.lock", Path(p).name) is None for p in paths)):
         raise ValueError("invalid registered execution lease inventory")
@@ -169,6 +182,56 @@ def _registered_leases(home: Path, source: Path) -> list[Path]:
     resources.mkdir(mode=0o700, parents=True, exist_ok=True)
     _updater()._check_directory(resources, private=False)
     return [Path(p) for p in paths] + [resources / "machine.lock", *resources.glob("*.lock")]
+
+
+def _reserve_lease_descriptors(count: int) -> None:
+    """Raise only this operator process's soft limit when the inventory requires it."""
+    required = count + EXECUTION_FENCE_FD_RESERVE
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft == resource.RLIM_INFINITY or soft >= required:
+        return
+    if hard != resource.RLIM_INFINITY and hard < required:
+        raise ExecutionFenceCapacityError(
+            f"{count} execution leases require a soft descriptor limit of {required}; hard limit is {hard}"
+        )
+    try:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (required, hard))
+    except (ValueError, OSError) as exc:
+        raise ExecutionFenceCapacityError(
+            f"cannot set the soft descriptor limit to {required} for {count} execution leases: {exc}"
+        ) from exc
+
+
+def _hold_execution_fence(
+    stack: ExitStack, home: Path, state: Path, source: Path, *, wait_seconds: float = 0,
+) -> None:
+    paths = set(_registered_leases(home, source))
+    paths.update((state / "locks/repositories").glob("*.lock"))
+    if len(paths) > MAX_EXECUTION_LEASES:
+        raise ValueError("unbounded execution lease inventory")
+    _reserve_lease_descriptors(len(paths))
+    ordered = sorted(paths)
+    deadline = time.monotonic() + wait_seconds
+    while True:
+        try:
+            with ExitStack() as acquired:
+                for path in ordered:
+                    _lease(acquired, path, create=True)
+                stack.callback(acquired.pop_all().close)
+            return
+        except BlockingIOError:
+            # A legacy supervisor may still run a Git sync under repository
+            # leases despite the drain. Release partial acquisitions before retrying.
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise
+            time.sleep(min(0.25, remaining))
+        except OSError as exc:
+            if exc.errno not in (errno.EMFILE, errno.ENFILE):
+                raise
+            raise ExecutionFenceCapacityError(
+                f"descriptor capacity exhausted acquiring {len(paths)} execution leases"
+            ) from exc
 
 
 def adopt_accepted_release(home: Path, revision: str) -> dict:
@@ -282,14 +345,11 @@ def recover(home: Path, *, force_restart: bool = False) -> dict:
             # Retained claims/spooled terminal results are not active work.
             # Existing flock ownership, including descendants, is authoritative.
             registry = (state / "repositories.json").read_bytes()
-            paths = sorted(set(_registered_leases(home, source)) |
-                           set((state / "locks/repositories").glob("*.lock")))
-            if len(paths) > 4096:
-                raise ValueError("unbounded repository lease inventory")
-            for path in paths:
-                _lease(repository_locks, path, create=True)
+            _hold_execution_fence(repository_locks, home, state, source)
         except BlockingIOError:
             return {"status": "waiting_for_active_leases", "changed": False}
+        except ExecutionFenceCapacityError as exc:
+            return {"status": "execution_fence_capacity_blocked", "changed": False, "reason": str(exc)}
         marker = state / rollout.FROZEN
         if prior.get("state") == "prepared":
             if marker.exists():
@@ -365,6 +425,22 @@ def _fetch(cache: Path) -> str:
     return _run(["/usr/bin/git", "-C", str(cache), "rev-parse", "refs/remotes/origin/agent-control"])
 
 
+def _fetch_with_repair(cache: Path, origin: str) -> str:
+    """One bounded automatic recovery of disposable cache, never task state."""
+    try:
+        return _fetch(cache)
+    except RuntimeError as exc:
+        if "service command failed: /usr/bin/git exit=128" not in str(exc):
+            raise
+        from scripts.macos_service_git_cache import rebuild_blocked_cache
+
+        if not rebuild_blocked_cache(cache, origin, _run):
+            raise
+        print("independent updater: blocked Git cache rebuilt from canonical remote",
+              file=sys.stderr)
+        return _fetch(cache)
+
+
 def _blob(cache: Path, commit: str, path: str) -> dict | None:
     object_name = f"{commit}:{path}"
     found = _run(["/usr/bin/git", "-C", str(cache), "ls-tree", commit, "--", path])
@@ -401,6 +477,11 @@ def _publish(cache: Path, paths: dict[str, dict]) -> None:
                             data=json.dumps(value, sort_keys=True) + "\n", env=env)
                 _run([*git, "update-index", "--add", "--cacheinfo", f"100644,{blob},{path}"], env=env)
             tree = _run([*git, "write-tree"], env=env)
+            # A durable response may be retried on every independent poll.
+            # Exact tree equality proves there is nothing to publish, even
+            # after a concurrent writer forced a fresh fetch and retry.
+            if tree == _run([*git, "rev-parse", f"{commit}^{{tree}}"]):
+                return
             new = _run([*git, "commit-tree", tree, "-p", commit],
                        data="Publish bounded host service response\n", env=env)
             try:
@@ -414,8 +495,8 @@ def _publish(cache: Path, paths: dict[str, dict]) -> None:
             Path(str(index) + ".lock").unlink(missing_ok=True)
 
 
-def poll(home: Path) -> dict:
-    """Consume only fixed service actions, independently of the task scheduler."""
+def poll(home: Path, *, repair_cache: bool = False) -> dict:
+    """Consume fixed service actions; rebuild cache only under watcher lease."""
     updater = _updater()
     state = _state(home)
     config, identity = _read(state / "supervisor-control.json"), _read(state / "host-identity.json")
@@ -430,7 +511,8 @@ def poll(home: Path) -> dict:
         raise ValueError("invalid service installation namespace")
     namespace = f".agent/hosts/{host}/supervisor/{installation}"
     cache = _mailbox(home, config)
-    snapshot = _fetch(cache)
+    snapshot = (_fetch_with_repair(cache, f"https://github.com/{config['repository']}.git")
+                if repair_cache else _fetch(cache))
     request = _blob(cache, snapshot, namespace + "/control.json")
     activation = home / updater.UPDATER_ROOT / "service-activation.json"
     if not activation.exists():

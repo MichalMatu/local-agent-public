@@ -51,7 +51,6 @@ from local_agent.runtime.task_contract import (
     validate_task,
 )
 from local_agent.runtime.executor import RuntimeExecutor
-from local_agent.runtime.host_claim_snapshot import host_status_fields
 from local_agent.version import RELEASE_VERSION
 from local_agent.paths import repository_root
 from local_agent.supervisor.macos_release_admission import macos_task_admission
@@ -338,7 +337,7 @@ def self_revision() -> str | None:
 
 
 def daemon_status_payload(state: str, **extra: Any) -> dict[str, Any]:
-    payload: dict[str, Any] = {
+    return {
         "version": 1,
         "daemon_version": DAEMON_VERSION,
         "state": state,
@@ -359,9 +358,10 @@ def daemon_status_payload(state: str, **extra: Any) -> dict[str, Any]:
         "current_task_id": _current_task_id,
         "current_attempt_id": _current_attempt_id,
         "current_task_digest": _current_task_digest,
+        "active_workers_observed": False,
+        "active_worker_count": None,
+        **extra,
     }
-    payload.update(host_status_fields(STATE_DIR) | extra)
-    return payload
 
 
 def publish_daemon_status(

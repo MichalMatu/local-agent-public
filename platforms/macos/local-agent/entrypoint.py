@@ -31,6 +31,9 @@ from local_agent.paths import repository_root
 from local_agent.operator import local as agent_operator
 from local_agent.operator import remote as agent_remote_operator
 from local_agent.repository.context import RepositoryContext, load_repository_registry
+from local_agent.supervisor.macos_release_admission import (
+    MacReleaseAdmissionBlocked, macos_task_admission,
+)
 
 REPO_ROOT = repository_root()
 LOOP_SECONDS = 0.5
@@ -188,13 +191,14 @@ def _quiescent_supervisor_status(supervisor_pid: int) -> dict[str, object] | Non
 
 def _quiescent_lease_observation(supervisor_pid: int, paths: tuple[Path, ...]) -> bool | None:
     """Accept a lock probe only while the same idle snapshot remains current."""
-    before = _quiescent_supervisor_status(supervisor_pid)
-    if before is None:
-        return None
-    busy = repository_leases_busy(paths)
-    if _quiescent_supervisor_status(supervisor_pid) != before:
-        return None
-    return busy
+    with macos_task_admission(agentd.STATE_DIR):
+        before = _quiescent_supervisor_status(supervisor_pid)
+        if before is None:
+            return None
+        busy = repository_leases_busy(paths)
+        if _quiescent_supervisor_status(supervisor_pid) != before:
+            return None
+        return busy
 
 
 def _updated_quiescent_lease_watch(
@@ -241,8 +245,21 @@ def _orphan_recovery_guard() -> Iterator[None]:
 
 def _recover_orphaned_leases_safely(paths: tuple[Path, ...]) -> tuple[int, ...]:
     """Recover stale repository holders only while owning the global daemon lock."""
-    with _orphan_recovery_guard():
+    with macos_task_admission(agentd.STATE_DIR), _orphan_recovery_guard():
         return recover_orphaned_repository_leases(paths, log=log)
+
+
+def _recycle_orphaned_supervisor(
+    child: subprocess.Popen[str], paths: tuple[Path, ...],
+) -> bool:
+    """Keep operator exclusion through both supervisor stop and holder recovery."""
+    with macos_task_admission(agentd.STATE_DIR):
+        if _quiescent_lease_observation(child.pid, paths) is not True:
+            return False
+        log("quiescent repository lease remained busy; recycling supervisor for orphan recovery")
+        stop_supervisor(child)
+        _recover_orphaned_leases_safely(paths)
+        return True
 
 
 def _recover_before_supervisor_start(repositories: list[RepositoryContext]) -> None:
@@ -404,15 +421,10 @@ def main() -> int:
                                 and now - quiescent_lease_busy_since
                                 >= QUIESCENT_LEASE_STALL_SECONDS
                             ):
-                                log(
-                                    "quiescent repository lease remained busy; "
-                                    "recycling supervisor for orphan recovery"
-                                )
-                                stop_supervisor(child)
-                                child = None
-                                quiescent_lease_busy_since = None
-                                _recover_orphaned_leases_safely(paths)
-                                continue
+                                if _recycle_orphaned_supervisor(child, paths):
+                                    child = None
+                                    quiescent_lease_busy_since = None
+                                    continue
                     else:
                         quiescent_lease_busy_since = _updated_quiescent_lease_watch(
                             quiescent_lease_busy_since,
@@ -420,6 +432,10 @@ def main() -> int:
                             leases_busy=False,
                             now=0.0,
                         )
+                except MacReleaseAdmissionBlocked:
+                    # Busy leases during an owned drain belong to the native
+                    # controller. They are not evidence of orphaned workers.
+                    quiescent_lease_busy_since = None
                 except Exception as exc:
                     log(f"lease recovery watchdog degraded: {type(exc).__name__}: {exc}")
                     if child is None:

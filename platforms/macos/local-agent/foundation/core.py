@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import json
 import os
-import queue
 import re
 import shutil
 import subprocess
@@ -16,12 +15,13 @@ from pathlib import Path
 from typing import Any, Mapping, Protocol
 
 import local_agent.foundation.storage as storage
+from local_agent.foundation.legacy_command import run_legacy_command
 from local_agent.config import TIMEOUTS
 from local_agent.foundation.process import (
-    BoundedTextBuffer,
     atomic_write_text,
     fsync_directory,
     popen_registered,
+    post_exit_output_drain_deadline,
     run_argv_bounded,
     spawn_shell,
     start_output_pump,
@@ -176,70 +176,22 @@ def run_command(
     *,
     stage: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    command_descriptor = command_log_descriptor(command, stage)
-    log(f"exec: {command_descriptor}")
-    started = time.monotonic()
-    proc = spawn_shell(command, cwd=WORK, env=ENV)
-    pump = start_output_pump(proc)
-    output = BoundedTextBuffer(MAX_OUTPUT)
-    reader_done = False
-    timed_out = False
-    background_process_leak = False
-    direct_process_finished = False
-
-    try:
-        while True:
-            elapsed = time.monotonic() - started
-            remaining = timeout - elapsed
-            if remaining <= 0 and proc.poll() is None and not timed_out:
-                timed_out = True
-                log(f"TIMEOUT after {timeout}s: {command_descriptor}")
-                kill_process_group(proc)
-
-            if proc.poll() is not None and not direct_process_finished:
-                direct_process_finished = True
-                background_process_leak = terminate_remaining_process_group(proc, log)
-
-            try:
-                item = pump.queue.get(timeout=0.25 if remaining > 0 else 0.05)
-                if item is None:
-                    reader_done = True
-                else:
-                    print(f"[CMD] {item}", end="", flush=True)
-                    output.append(item)
-            except queue.Empty:
-                pass
-
-            if direct_process_finished and reader_done:
-                break
-    finally:
-        if proc.poll() is None:
-            kill_process_group(proc)
-        pump.stop()
-        unregister_process(proc)
-
-    exit_code = proc.returncode if proc.returncode is not None else 124
-    if timed_out:
-        exit_code = 124
-    elif background_process_leak:
-        exit_code = 126
-
-    elapsed = time.monotonic() - started
-    log(f"exec finished exit={exit_code} elapsed={elapsed:.1f}s: {command_descriptor}")
-
-    return {
-        "command": command,
-        "exit_code": exit_code,
-        "output": output.text(),
-        "elapsed_seconds": round(elapsed, 3),
-        "timed_out": timed_out,
-        "background_process_leak": background_process_leak,
-        **(
-            {"failure_reason": "background_process_leak"}
-            if background_process_leak
-            else {}
-        ),
-    }
+    """Delegate legacy shell execution without growing the Core monolith."""
+    return run_legacy_command(
+        command,
+        timeout,
+        descriptor=command_log_descriptor(command, stage),
+        cwd=WORK,
+        env=ENV,
+        log=log,
+        spawn=spawn_shell,
+        start_pump=start_output_pump,
+        terminate_leftovers=terminate_remaining_process_group,
+        kill_group=kill_process_group,
+        unregister=unregister_process,
+        output_limit=MAX_OUTPUT,
+        post_exit_deadline=post_exit_output_drain_deadline,
+    )
 
 
 def validate_branch(branch: str, *, cwd: Path | None = None) -> str:

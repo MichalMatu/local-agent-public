@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "url": "http://127.0.0.1:8787/",
+  "devices": ["desktop", "tablet", "mobile", "mobile-landscape"],
+  "color_scheme": "light",
+  "full_page": true,
+  "scroll_checkpoints": true,
+  "masks": ["[data-visual-qa-private]"],
+  "fail_on": ["step", "pageerror", "overflow", "http"],
+  "steps": [
+    {"action": "assert_visible", "selector": "body"},
+    {"action": "scroll", "pixels": 600, "capture": "after-scroll"},
+    {"action": "screenshot", "capture": "summary"}
+  ]
+}

@@ -13,9 +13,13 @@ import uuid
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
+# Child processes need the shared Linux core even in a minimal source fixture
+# without the optional Debian adapter package under local-agent/linux_agent.
+CHILD_PYTHONPATH = os.pathsep.join((str(ROOT.parent / "core"), str(ROOT)))
 sys.path.insert(0, str(ROOT))
 from linux_agent.agent import Agent
 from linux_agent.git_transport import GitError
+from linux_agent.foundation.state_io import read_bounded_state_file
 
 
 def git(*args, cwd=None):
@@ -59,6 +63,65 @@ class LinuxGitPilotTests(unittest.TestCase):
             "commit", "-m", "enqueue " + task_id, cwd=self.writer)
         git("push", cwd=self.writer)
         return task
+
+    def test_compact_git_result_fences_new_ledger_even_with_reintroduced_task(self):
+        from linux_agent.runtime.task_contract import task_digest
+        marker = self.root / "do-not-replay"
+        task = self.send(task_id="retired", commands=[f"printf x >> '{marker}'"])
+        self.assertEqual(self.agent.once()["status"], "done")
+        git("pull", "--ff-only", cwd=self.writer)
+        root = self.writer / self.agent.transport.prefix
+        result_path = root / "task-results/retired.json"
+        oid = git("hash-object", str(result_path), cwd=self.writer)
+        result_path.write_text(json.dumps({
+            "version": 2, "id": "retired", "status": "done",
+            "target_host_id": self.config["host_id"],
+            "target_installation_id": self.config["installation_id"],
+            "task_digest": task_digest(task), "result_oid": oid,
+        }))
+        (root / "tasks/retired.json").unlink()
+        git("add", "-A", cwd=self.writer)
+        git("-c", "user.name=Fixture", "-c", "user.email=fixture@local.invalid",
+            "commit", "-m", "fixture compact completion", cwd=self.writer)
+        git("push", cwd=self.writer)
+        self.send(task_id="retired", commands=[f"printf x >> '{marker}'"])
+        # Independent state has no old local claim or receipt, so the
+        # remote completion itself must prevent execution.
+        fresh_state = self.root / "fresh"
+        fresh_state.mkdir(mode=0o700)
+        agent = Agent(self.config, fresh_state)
+        self.assertEqual(agent.once()["status"], "idle")
+        self.assertFalse(agent._claim_path("retired").exists())
+        self.assertEqual(marker.read_text(), "x")
+
+    def test_compact_completion_matches_local_spool_without_republication(self):
+        marker = self.root / "compact-no-replay"
+        self.send(task_id="compact", commands=[f"printf x >> '{marker}'"])
+        self.assertEqual(self.agent.once()["status"], "done")
+        git("pull", "--ff-only", cwd=self.writer)
+        path = self.writer / self.agent.transport.prefix / "task-results/compact.json"
+        original = path.read_bytes()
+        full = json.loads(original)
+        receipt = {k: full[k] for k in ("id", "status", "target_host_id",
+                                       "target_installation_id", "task_digest")}
+        receipt.update(version=2, result_oid=git("hash-object", str(path), cwd=self.writer))
+        def publish_receipt(record):
+            path.write_text(json.dumps(record))
+            git("add", str(path.relative_to(self.writer)), cwd=self.writer)
+            git("-c", "user.name=Fixture", "-c", "user.email=fixture@local.invalid",
+                "commit", "-m", "compact completion", cwd=self.writer)
+            git("push", cwd=self.writer)
+        publish_receipt(receipt)
+        self.agent.transport.refresh()
+        self.assertEqual(self.agent.publish_pending(remote_refreshed=True), 1)
+        self.agent.transport.publish("compact", original)
+        self.assertEqual(self.agent.transport.remote_result("compact"), path.read_bytes())
+        self.assertEqual(marker.read_text(), "x")
+        self.assertEqual(self.agent._spool_path("compact").read_bytes(), original)
+        publish_receipt({**receipt, "result_oid": "0" * 40})
+        with self.assertRaisesRegex(GitError, "immutable remote result conflict"):
+            self.agent.publish_pending()
+        self.assertEqual(marker.read_text(), "x")
 
     def test_unsupported_output_policy_is_failed_before_executor_and_never_replayed(self):
         marker = self.root / "forbidden-output-policy"
@@ -124,12 +187,280 @@ class LinuxGitPilotTests(unittest.TestCase):
         spools = sorted((self.state / "results").glob("*.json"))
         self.assertEqual(len(spools), 3)
         before = [p.read_bytes() for p in spools]
-        with mock.patch.object(
+        # Retained results must be compared by one remote tree listing, NOT
+        # by N individual ls-tree/cat-file subprocesses on every idle poll.
+        with (mock.patch.object(
             self.agent.transport, "refresh", wraps=self.agent.transport.refresh
-        ) as refresh:
+        ) as refresh,
+              mock.patch.object(
+                  self.agent.transport, "remote_result_objects",
+                  wraps=self.agent.transport.remote_result_objects
+              ) as tree,
+              mock.patch.object(
+                  self.agent.transport, "_blob",
+                  side_effect=AssertionError("per-result Git lookup")
+              )):
             self.assertEqual(self.agent.publish_pending(), 3)
             self.assertEqual(refresh.call_count, 1)
+            self.assertEqual(tree.call_count, 1)
         self.assertEqual([p.read_bytes() for p in spools], before)
+
+    def _retention_fixture(self, statuses):
+        self.state.mkdir(mode=0o700, exist_ok=True)
+        remote = {}
+        for index, status in enumerate(statuses):
+            tid = f"retention-{index:03d}"
+            digest = "a" * 64
+            self.agent.claim(tid, digest)
+            self.agent.spool({
+                "version": 1, "id": tid, "status": status,
+                "target_host_id": self.config["host_id"],
+                "target_installation_id": self.config["installation_id"],
+                "task_digest": digest, "result": {"id": tid, "status": status},
+            })
+            path = self.agent._spool_path(tid)
+            os.utime(path, ns=(index + 1, index + 1))
+            data = path.read_bytes()
+            remote[tid] = ("100644", "blob", self.agent.transport.git_blob_oid(data, "0" * 40))
+        return remote
+
+    def test_host_retention_50_keeps_unknown_claims_and_newest_terminal(self):
+        remote = self._retention_fixture(["done"] * 54 + ["unknown", "failed"])
+        with mock.patch.object(self.agent.transport, "remote_result_objects", return_value=remote):
+            self.agent.publish_pending(remote_refreshed=True)
+            self.assertEqual(len(list((self.state / "results").glob("*.json"))), 56)
+            self.config["host_result_compaction_enabled"] = True
+            self.agent.publish_pending(remote_refreshed=True)
+        self.assertEqual(len(list((self.state / "results").glob("*.json"))), 51)
+        self.assertEqual(len(list((self.state / "retired-results").glob("*.json"))), 5)
+        self.assertEqual(len(list((self.state / "claims").glob("*.json"))), 56)
+        self.assertTrue(self.agent._spool_path("retention-054").exists())
+        self.assertFalse(self.agent._spool_path("retention-004").exists())
+        self.assertTrue(self.agent._spool_path("retention-005").exists())
+        restarted = Agent(self.config, self.state)
+        self.assertEqual(restarted.recover(), 0)
+        self.assertEqual(restarted._retired_receipt("retention-000")["status"], "done")
+        with self.assertRaisesRegex(ValueError, "cannot be recreated"):
+            restarted.spool({"id": "retention-000", "status": "unknown"})
+
+    def test_host_retention_missing_claim_does_not_allow_replay(self):
+        self.config.update(host_result_compaction_enabled=True, host_result_retention=1)
+        remote = self._retention_fixture(["done", "done"])
+        with mock.patch.object(self.agent.transport, "remote_result_objects", return_value=remote):
+            self.agent.publish_pending(remote_refreshed=True)
+        task_id = "retention-000"
+        with self.assertRaisesRegex(ValueError, "cannot be claimed again"):
+            self.agent.claim(task_id, "b" * 64)
+        self.agent._claim_path(task_id).unlink()
+        with self.assertRaisesRegex(ValueError, "invalid retired result or claim"):
+            Agent(self.config, self.state).claim(task_id, "b" * 64)
+        self.assertFalse(self.agent._claim_path(task_id).exists())
+        self.assertFalse(self.agent._spool_path(task_id).exists())
+
+    def test_host_retention_unconfirmed_result_is_not_removed(self):
+        self.config.update(host_result_compaction_enabled=True, host_result_retention=1)
+        remote = self._retention_fixture(["done", "done", "done"])
+        remote.pop("retention-000")
+        with (mock.patch.object(self.agent.transport, "remote_result_objects", return_value=remote),
+              mock.patch.object(self.agent.transport, "publish") as publish):
+            self.agent.publish_pending(remote_refreshed=True)
+        publish.assert_called_once()
+        self.assertTrue(self.agent._spool_path("retention-000").exists())
+        self.assertFalse(self.agent._spool_path("retention-001").exists())
+        self.assertTrue(self.agent._spool_path("retention-002").exists())
+
+    def test_host_retention_crash_after_receipt_and_corrupt_receipt(self):
+        self.config.update(host_result_compaction_enabled=True, host_result_retention=1)
+        remote = self._retention_fixture(["done", "done"])
+        original = Path.unlink
+        def fail_one(path, *args, **kwargs):
+            if path == self.agent._spool_path("retention-000"):
+                raise OSError("simulated interruption before unlink")
+            return original(path, *args, **kwargs)
+        with mock.patch.object(self.agent.transport, "remote_result_objects", return_value=remote):
+            with mock.patch.object(Path, "unlink", fail_one):
+                with self.assertRaisesRegex(OSError, "simulated interruption"):
+                    self.agent.publish_pending(remote_refreshed=True)
+            self.assertTrue(self.agent._spool_path("retention-000").exists())
+            self.assertIsNotNone(self.agent._retired_receipt("retention-000"))
+            self.agent.publish_pending(remote_refreshed=True)
+        self.assertFalse(self.agent._spool_path("retention-000").exists())
+        receipt = self.agent._retired_path("retention-000")
+        receipt.write_text("{}")
+        with self.assertRaisesRegex(ValueError, "invalid retired result"):
+            Agent(self.config, self.state).recover()
+        self.assertFalse(self.agent._spool_path("retention-000").exists())
+
+    def test_retired_recovery_cache_avoids_reads_and_revalidates_changes(self):
+        self.config.update(host_result_compaction_enabled=True, host_result_retention=1)
+        remote = self._retention_fixture(["done"] * 55)
+        with mock.patch.object(self.agent.transport, "remote_result_objects", return_value=remote):
+            self.agent.publish_pending(remote_refreshed=True)
+        from linux_agent import agent as module
+        with mock.patch.object(module, "read_bounded_state_file",
+                               wraps=module.read_bounded_state_file) as read:
+            self.assertEqual(self.agent.recover(), 0)
+            self.assertEqual(read.call_count, 108)
+            read.reset_mock()
+            self.assertEqual(self.agent.recover(), 0)
+            self.assertEqual(read.call_count, 0)
+            receipt = self.agent._retired_path("retention-000")
+            receipt.write_text("{}")
+            with self.assertRaisesRegex(ValueError, "invalid retired result"):
+                self.agent.recover()
+            self.assertFalse(self.agent._spool_path("retention-000").exists())
+
+    def test_retired_recovery_cache_bounded_and_expires(self):
+        self.config.update(host_result_compaction_enabled=True, host_result_retention=1)
+        remote = self._retention_fixture(["done"] * 5)
+        with mock.patch.object(self.agent.transport, "remote_result_objects", return_value=remote):
+            self.agent.publish_pending(remote_refreshed=True)
+        from linux_agent import agent as module
+        with (mock.patch.object(module, "RECOVERY_CACHE_MAX", 2),
+              mock.patch.object(module.time, "monotonic", return_value=100.0) as clock,
+              mock.patch.object(module, "read_bounded_state_file",
+                                wraps=module.read_bounded_state_file) as read):
+            self.assertEqual(self.agent.recover(), 0)
+            self.assertEqual(len(self.agent._recovery_cache), 2)
+            self.assertEqual(read.call_count, 8)
+            read.reset_mock()
+            self.assertEqual(self.agent.recover(), 0)
+            self.assertEqual(read.call_count, 4)
+            clock.return_value += module.RECOVERY_CACHE_TTL + 1
+            read.reset_mock()
+            self.assertEqual(self.agent.recover(), 0)
+            self.assertEqual(read.call_count, 8)
+        self.agent._claim_path("retention-000").write_text("{}")
+        with self.assertRaisesRegex(ValueError, "invalid retired result"):
+            self.agent.recover()
+
+    def test_host_retention_config_and_remote_conflict(self):
+        for invalid in (True, 0, -1, 1001, "50"):
+            with self.subTest(invalid=invalid):
+                with self.assertRaisesRegex(ValueError, "host_result_retention"):
+                    Agent({**self.config, "host_result_retention": invalid}, self.state)
+        self.config.update(host_result_compaction_enabled=True, host_result_retention=1)
+        remote = self._retention_fixture(["done", "done"])
+        remote["retention-000"] = ("100644", "blob", "0" * 40)
+        with mock.patch.object(self.agent.transport, "remote_result_objects", return_value=remote):
+            with self.assertRaisesRegex(GitError, "immutable remote result conflict"):
+                self.agent.publish_pending(remote_refreshed=True)
+        self.assertTrue(self.agent._spool_path("retention-000").exists())
+        self.assertFalse(self.agent._retired_path("retention-000").exists())
+
+    def test_publication_cache_rechecks_metadata_remote_and_expiry(self):
+        self.send(task_id="cached")
+        self.assertEqual(self.agent.once()["status"], "done")
+        self.assertEqual(self.agent.publish_pending(), 1)
+        self.assertIn("cached", self.agent._publication_cache)
+        with mock.patch.object(self.agent, "_verified_spool_bytes",
+                               wraps=self.agent._verified_spool_bytes) as verify:
+            self.assertEqual(self.agent.publish_pending(), 1)
+            verify.assert_not_called()
+            # Expiry requires full byte/claim verification even if unchanged.
+            fp, _ = self.agent._publication_cache["cached"]
+            self.agent._publication_cache["cached"] = (fp, -1e12)
+            self.assertEqual(self.agent.publish_pending(), 1)
+            self.assertEqual(verify.call_count, 1)
+        claim = self.agent._claim_path("cached")
+        old = claim.stat()
+        original = claim.read_bytes()
+        changed = original.replace(b"execution_may_have_started", b"execution_may_have_stoppED")
+        self.assertNotEqual(changed, original)
+        self.assertEqual(len(changed), len(original))
+        claim.write_bytes(changed)
+        os.utime(claim, ns=(old.st_atime_ns, old.st_mtime_ns))
+        with self.assertRaisesRegex(ValueError, "invalid durable result"):
+            self.agent.publish_pending()
+        self.assertNotIn("cached", self.agent._publication_cache)
+        claim.write_bytes(original)
+        self.assertEqual(self.agent.publish_pending(), 1)
+        with mock.patch.object(self.agent.transport, "remote_result_objects",
+                               return_value={"cached": ("100644", "blob", "0" * 40)}):
+            with self.assertRaisesRegex(GitError, "immutable remote result conflict"):
+                self.agent.publish_pending()
+
+    def test_publication_cache_missing_remote_republishes_without_replay(self):
+        self.send(task_id="cached")
+        self.assertEqual(self.agent.once()["status"], "done")
+        self.assertEqual(self.agent.publish_pending(), 1)
+        original = self.agent._spool_path("cached").read_bytes()
+        with (mock.patch.object(self.agent.transport, "remote_result_objects",
+                                return_value={}),
+              mock.patch.object(self.agent.transport, "publish") as publish):
+            self.assertEqual(self.agent.publish_pending(), 1)
+            publish.assert_called_once_with("cached", original)
+        self.assertNotIn("cached", self.agent._publication_cache)
+        self.assertEqual(Agent(self.config, self.state)._publication_cache, {})
+
+    def test_publication_cache_rejects_missing_claim_and_modified_result(self):
+        self.send(task_id="cached")
+        self.assertEqual(self.agent.once()["status"], "done")
+        self.assertEqual(self.agent.publish_pending(), 1)
+        claim = self.agent._claim_path("cached")
+        original = claim.read_bytes()
+        claim.unlink()
+        with self.assertRaisesRegex(ValueError, "invalid durable result"):
+            self.agent.publish_pending()
+        self.assertNotIn("cached", self.agent._publication_cache)
+        claim.write_bytes(original)
+        self.assertEqual(self.agent.publish_pending(), 1)
+        spool = self.agent._spool_path("cached")
+        value = json.loads(spool.read_bytes())
+        value["result"]["unexpected"] = "changed"
+        spool.write_text(json.dumps(value))
+        with self.assertRaisesRegex(GitError, "immutable remote result conflict"):
+            self.agent.publish_pending()
+        self.assertNotIn("cached", self.agent._publication_cache)
+
+    def test_publication_cache_is_bounded_and_rejects_replaced_spool(self):
+        for n in range(2):
+            if n:
+                git("pull", "--ff-only", cwd=self.writer)
+            self.send(task_id=f"cap-{n}")
+            self.assertEqual(self.agent.once()["status"], "done")
+        self.agent._publication_cache.clear()
+        with mock.patch("linux_agent.agent.PUBLICATION_CACHE_MAX", 1):
+            self.assertEqual(self.agent.publish_pending(), 2)
+            self.assertEqual(len(self.agent._publication_cache), 1)
+            with mock.patch.object(self.agent, "_verified_spool_bytes",
+                                   wraps=self.agent._verified_spool_bytes) as verify:
+                self.assertEqual(self.agent.publish_pending(), 2)
+                self.assertEqual(verify.call_count, 1)
+        cached_id, = self.agent._publication_cache
+        spool = self.agent._spool_path(cached_id)
+        spool.unlink()
+        spool.symlink_to(self.root / "missing")
+        with self.assertRaisesRegex(ValueError, "invalid durable result"):
+            self.agent.publish_pending()
+        self.assertNotIn(cached_id, self.agent._publication_cache)
+
+    def test_result_tree_object_mismatch_fails_closed_without_replay(self):
+        marker = self.root / "do-not-repeat"
+        self.send(task_id="sealed", commands=[f"printf x >> '{marker}'"])
+        self.assertEqual(self.agent.once()["status"], "done")
+        spool = self.agent._spool_path("sealed")
+        original = spool.read_bytes()
+        with mock.patch.object(
+            self.agent.transport, "remote_result_objects",
+            return_value={"sealed": ("100644", "blob", "0" * 40)},
+        ):
+            with self.assertRaisesRegex(GitError, "immutable remote result conflict"):
+                self.agent.publish_pending()
+        self.assertEqual(spool.read_bytes(), original)
+        self.assertEqual(marker.read_text(), "x")
+        self.assertEqual(self.agent.once()["status"], "idle")
+        self.assertEqual(marker.read_text(), "x")
+
+    def test_result_tree_symlink_refused_without_republishing(self):
+        self.send(task_id="sealed")
+        self.assertEqual(self.agent.once()["status"], "done")
+        with mock.patch.object(
+            self.agent.transport, "remote_result_objects",
+            return_value={"sealed": ("120000", "blob", "0" * 40)},
+        ):
+            with self.assertRaisesRegex(GitError, "immutable remote result conflict"):
+                self.agent.publish_pending()
 
     def test_idle_cycle_uses_one_refresh_and_does_not_reinspect_claimed(self):
         self.send(task_id="existing")
@@ -143,6 +474,39 @@ class LinuxGitPilotTests(unittest.TestCase):
         self.assertEqual(refresh.call_count, 1)
         self.assertFalse(any("/tasks/existing.json" in c.args[0]
                              for c in blobs.call_args_list))
+
+    def test_pending_payloads_are_read_only_as_consumed(self):
+        for task_id in ("batch-c", "batch-a", "batch-b"):
+            self.send(task_id=task_id)
+        self.agent.transport.refresh()
+        with mock.patch.object(
+            self.agent.transport, "pending_task", wraps=self.agent.transport.pending_task
+        ) as pending:
+            candidates = self.agent.transport.task_candidates(skip_ids={"batch-a"})
+            self.assertEqual(pending.call_count, 0)
+            first_id, raw = next(candidates)
+            self.assertEqual(first_id, "batch-b")
+            self.assertEqual(json.loads(raw)["id"], first_id)
+            self.assertEqual(pending.call_count, 1)
+            second_id, _ = next(candidates)
+            self.assertEqual(second_id, "batch-c")
+            self.assertEqual(pending.call_count, 2)
+            with self.assertRaises(StopIteration):
+                next(candidates)
+
+    def test_large_backlog_does_not_read_later_payloads_before_first_task(self):
+        for task_id in ("queued-c", "queued-b", "queued-a"):
+            self.send(task_id=task_id)
+        with mock.patch.object(
+            self.agent.transport, "_blob", wraps=self.agent.transport._blob
+        ) as blobs:
+            self.assertEqual(self.agent.once()["id"], "queued-a")
+        paths = [call.args[0] for call in blobs.call_args_list]
+        self.assertFalse(any(p.endswith("/queued-b.json") or p.endswith("/queued-c.json")
+                             for p in paths))
+        self.assertEqual(self.agent.once()["id"], "queued-b")
+        self.assertEqual(self.agent.once()["id"], "queued-c")
+        self.assertEqual(self.agent.once()["status"], "idle")
 
     def test_single_pending_task_recheck_avoids_full_rescan(self):
         self.send(task_id="fresh")
@@ -313,7 +677,7 @@ class LinuxGitPilotTests(unittest.TestCase):
         lease = execution_lease_path(
             self.state / "locks" / "host-execution", "host-task:linux-pilot-1"
         )
-        env = dict(os.environ, PYTHONPATH=str(ROOT))
+        env = dict(os.environ, PYTHONPATH=CHILD_PYTHONPATH)
         code = (
             "from pathlib import Path; from linux_agent.agent import Agent; "
             f"config={self.config!r}; state=Path({str(self.state)!r}); "
@@ -435,7 +799,7 @@ class LinuxGitPilotTests(unittest.TestCase):
         config = self.root / "private-config.json"
         config.write_text(json.dumps(self.config))
         config.chmod(0o600)
-        env = dict(os.environ, PYTHONPATH=str(ROOT))
+        env = dict(os.environ, PYTHONPATH=CHILD_PYTHONPATH)
         runner = subprocess.Popen(
             [sys.executable, "-m", "linux_agent", "--config", str(config),
              "--state", str(self.state), "serve"],
@@ -496,7 +860,7 @@ class LinuxGitPilotTests(unittest.TestCase):
         )
         runner = subprocess.Popen(
             [sys.executable, "-c", script, str(config), str(self.state)],
-            env=dict(os.environ, PYTHONPATH=str(ROOT)),
+            env=dict(os.environ, PYTHONPATH=CHILD_PYTHONPATH),
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
@@ -693,6 +1057,45 @@ class LinuxGitPilotTests(unittest.TestCase):
         )
         local = self.state / "results/linux-pilot-1.json"
         self.assertEqual(remote.read_bytes(), local.read_bytes())
+
+    def test_bounded_state_reader_rejects_sparse_fifo_and_symlink(self):
+        path = self.root / "bounded-state"
+        path.write_bytes(b"abcd")
+        self.assertEqual(read_bounded_state_file(path, 4, label="state"), b"abcd")
+        with path.open("wb") as stream:
+            stream.truncate(128 * 1024 * 1024)
+        with self.assertRaisesRegex(ValueError, "size exceeds limit"):
+            read_bounded_state_file(path, 4, label="state")
+        path.unlink()
+        os.mkfifo(path)
+        with self.assertRaisesRegex(ValueError, "not a regular file"):
+            read_bounded_state_file(path, 4, label="state")
+        path.unlink()
+        outside = self.root / "outside"
+        outside.write_bytes(b"keep")
+        path.symlink_to(outside)
+        with self.assertRaises(ValueError):
+            read_bounded_state_file(path, 4, label="state")
+        self.assertEqual(outside.read_bytes(), b"keep")
+
+    def test_oversized_host_claim_and_spool_are_never_published(self):
+        task_id = "oversized"
+        self.agent.claim(task_id, "a" * 64)
+        self.agent.spool({"id": task_id, "status": "done"})
+        claim = self.agent._claim_path(task_id)
+        spool = self.agent._spool_path(task_id)
+        with claim.open("wb") as stream:
+            stream.truncate(4097)
+        with self.assertRaisesRegex(ValueError, "invalid durable result"):
+            self.agent._verified_spool_bytes(spool)
+        with spool.open("wb") as stream:
+            stream.truncate(4 * 1024 * 1024 + 1)
+        with self.assertRaisesRegex(ValueError, "invalid durable result"):
+            self.agent._verified_spool_bytes(spool)
+        with self.assertRaisesRegex(ValueError, "invalid durable result"):
+            self.agent.spool({"id": task_id, "status": "done"})
+        self.assertEqual(spool.stat().st_size, 4 * 1024 * 1024 + 1)
+        self.assertEqual(claim.stat().st_size, 4097)
 
     def test_corrupt_durable_spool_never_published_or_reexecuted(self):
         marker = self.root / "corrupt-spool-effect"

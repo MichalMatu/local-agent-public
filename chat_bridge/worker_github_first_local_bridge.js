@@ -229,6 +229,19 @@ async function githubFirstLocalRunLaunch(launch, ops = {}) {
   return { ok: false, status: "submission_unknown" };
 }
 
+// One composer lane per conversation, shared by parent wake and MVP delivery.
+// Keep transport claims and Send implementations independent. No replay or timeout.
+const bridgeChatDeliveryTails = new Map();
+function bridgeChatDelivery(url, work) {
+  const previous = bridgeChatDeliveryTails.get(url) || Promise.resolve();
+  const result = previous.then(work);
+  const tail = result.then(() => undefined, () => undefined);
+  bridgeChatDeliveryTails.set(url, tail);
+  return result.finally(() => {
+    if (bridgeChatDeliveryTails.get(url) === tail) bridgeChatDeliveryTails.delete(url);
+  });
+}
+
 async function githubFirstLocalRunParentWake(wake, ops = {}) {
   if (!wake || wake.kind !== "parent_wake" || wake.schema_version !== 1 ||
       !/^wake-[0-9a-f]{64}$/.test(String(wake.wake_id || "")) ||
@@ -238,6 +251,10 @@ async function githubFirstLocalRunParentWake(wake, ops = {}) {
       !wake.child_request_ids.length || wake.child_request_ids.length > 4) {
     throw new Error("Invalid GitHub-first parent wake");
   }
+  return bridgeChatDelivery(wake.parent_url, () => githubFirstLocalSendParentWake(wake, ops));
+}
+
+async function githubFirstLocalSendParentWake(wake, ops) {
   const marker = "githubFirstLocalParentWakeV1:" + wake.wake_id;
   const storage = ops.storage || chrome.storage.local;
   if ((await storage.get(marker))[marker]) return { ok: false, status: "already_consumed" };

@@ -77,6 +77,7 @@ class RemoteHostWorkerTests(unittest.TestCase):
             mock.patch.object(worker, "refresh_host_control_checkout"),
             mock.patch.object(worker, "require_host_publication_identity"),
             mock.patch.object(worker, "_published_host_result_names", return_value=frozenset()),
+            mock.patch.object(worker, "_remote_completion_already_published", return_value=False),
         ]
         self.mocks = [p.start() for p in self.patches]
         for p in self.patches:
@@ -114,6 +115,67 @@ class RemoteHostWorkerTests(unittest.TestCase):
             worker.pending_host_task_ids(self.source, self.state),
             ("duplicate", "foreign", "malformed", "sample"),
         )
+
+    def test_retired_id_is_not_admitted_even_after_remote_result_removal(self) -> None:
+        inbox = self.checkout / self.source.namespace / "tasks"
+        inbox.mkdir(parents=True)
+        (inbox / "sample.json").write_text(json.dumps(self.task))
+        base = self.state / "host-tasks"
+        base.mkdir(mode=0o700)
+        retired = base / "retired-results"
+        retired.mkdir(mode=0o700)
+        worker.host_tasks._durable_private_result(retired / "sample.json", {
+            "version": 1, "id": "sample", "status": "done",
+            "target_host_id": HOST_ID, "target_installation_id": INSTALL,
+            "task_digest": task_digest(self.task), "result_oid": "a"*40,
+        })
+        self.assertEqual(worker.pending_host_task_ids(self.source, self.state), ())
+        with self.assertRaisesRegex(ValueError, "retired host task"):
+            self.run_one()
+        self.mocks[1].assert_not_called()
+        self.assertFalse((self.root / "counter.txt").exists())
+        self.assertFalse((base / "claims").exists())
+
+    def test_retired_partial_result_only_republishes_exact_original_blob(self) -> None:
+        import hashlib
+        self.assertEqual(self.run_one(), "published")
+        base = self.state / "host-tasks"
+        result_path = base / "results/sample.json"
+        result = json.loads(result_path.read_text())
+        payload = {
+            "version": 1, "id": "sample", "status": result["status"],
+            "target_host_id": HOST_ID, "target_installation_id": INSTALL,
+            "task_digest": result["task_digest"], "result": result,
+        }
+        data = (json.dumps(payload, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+        oid = hashlib.sha1(b"blob " + str(len(data)).encode("ascii") + b"\0" + data).hexdigest()
+        retired = base / "retired-results"
+        retired.mkdir(mode=0o700)
+        worker.host_tasks._durable_private_result(retired / "sample.json", {
+            "version": 1, "id": "sample", "status": "done",
+            "target_host_id": HOST_ID, "target_installation_id": INSTALL,
+            "task_digest": task_digest(self.task), "result_oid": oid,
+        })
+        self.assertEqual(self.run_one(), "published")
+        result["unexpected"] = "altered"
+        worker.host_tasks._durable_private_result(result_path, result)
+        with self.assertRaisesRegex(ValueError, "original publication"):
+            self.run_one()
+        self.assertEqual((self.root / "counter.txt").read_text(), "first")
+
+    def test_foreign_retirement_receipt_fails_closed(self) -> None:
+        base = self.state / "host-tasks"
+        base.mkdir(mode=0o700)
+        retired = base / "retired-results"
+        retired.mkdir(mode=0o700)
+        worker.host_tasks._durable_private_result(retired / "sample.json", {
+            "version": 1, "id": "sample", "status": "done",
+            "target_host_id": "foreign", "target_installation_id": INSTALL,
+            "task_digest": task_digest(self.task), "result_oid": "a"*40,
+        })
+        with self.assertRaisesRegex(ValueError, "identity mismatch"):
+            self.run_one()
+        self.mocks[1].assert_not_called()
 
     def test_discovery_keeps_invalid_targets_for_validation(self) -> None:
         inbox = self.checkout / self.source.namespace / "tasks"
@@ -362,6 +424,93 @@ class RemoteHostWorkerTests(unittest.TestCase):
         (namespace_root / "hosts").symlink_to(self.root, target_is_directory=True)
         with self.assertRaisesRegex(ValueError, "symlink"):
             worker.pending_host_task_ids(self.source, self.state)
+
+    def test_published_leaf_symlink_still_fails_discovery(self) -> None:
+        inbox = self.checkout / self.source.namespace / "tasks"
+        inbox.mkdir(parents=True)
+        (inbox / "sample.json").write_text("{}")
+        remote = self.checkout / self.source.namespace / worker.HOST_REMOTE_RESULT_DIR
+        remote.mkdir()
+        (remote / "sample.json").symlink_to(self.root / "missing")
+        self.mocks[10].return_value = frozenset({"sample.json"})
+        with self.assertRaisesRegex(ValueError, "symlink"):
+            worker.pending_host_task_ids(self.source, self.state)
+
+    def test_discovery_order_limit_and_fresh_directory_observation(self) -> None:
+        inbox = self.checkout / self.source.namespace / "tasks"
+        inbox.mkdir(parents=True)
+        for name in ("b", "a", "c"):
+            (inbox / f"{name}.json").write_text(json.dumps({**self.task, "id": name}))
+        (inbox / "0-symlink.json").symlink_to(inbox / "a.json")
+        (inbox / "0-folder.json").mkdir()
+        base = self.state / "host-tasks"
+        base.mkdir(mode=0o700)
+        for name in ("results", "claims", "remote-approvals"):
+            (base / name).mkdir(mode=0o700)
+        for name in ("retry", "orphan"):
+            (base / "remote-approvals" / f"{name}.json").write_text("{}")
+            (base / "claims" / f"{name}.json").write_text("{}")
+        (base / "results" / "retry.json").write_text("{}")
+        self.assertEqual(worker.pending_host_task_ids(self.source, self.state, limit=3),
+                         ("retry", "orphan", "a"))
+        self.mocks[10].return_value = frozenset({"retry.json", "orphan.json", "a.json"})
+        self.assertEqual(worker.pending_host_task_ids(self.source, self.state), ("b", "c"))
+        (inbox / "b.json").unlink()
+        self.assertEqual(worker.pending_host_task_ids(self.source, self.state), ("c",))
+
+    def test_published_history_skips_private_leaf_probes_but_retries_unpublished(self) -> None:
+        base = self.state / "host-tasks"
+        base.mkdir(mode=0o700)
+        for name in ("results", "claims", "remote-approvals"):
+            (base / name).mkdir(mode=0o700)
+        published = {f"history-{i:03d}.json" for i in range(100)}
+        for name in published | {"retry.json", "orphan.json"}:
+            (base / "claims" / name).write_text("{}")
+            (base / "remote-approvals" / name).write_text("{}")
+            if name != "orphan.json":
+                (base / "results" / name).write_text("{}")
+        self.mocks[10].return_value = frozenset(published)
+        is_file, exists = Path.is_file, Path.exists
+        probes = []
+
+        def record_file(path):
+            probes.append(path)
+            return is_file(path)
+
+        def record_exists(path):
+            probes.append(path)
+            return exists(path)
+
+        with (
+            mock.patch.object(Path, "is_file", record_file),
+            mock.patch.object(Path, "exists", record_exists),
+        ):
+            self.assertEqual(worker.pending_host_task_ids(self.source, self.state),
+                             ("retry", "orphan"))
+        self.assertFalse(any(path.name in published for path in probes))
+        self.assertIn(base / "remote-approvals" / "retry.json", probes)
+        self.assertIn(base / "results" / "orphan.json", probes)
+        self.mocks[10].return_value = frozenset(published - {"history-000.json"})
+        self.assertEqual(worker.pending_host_task_ids(self.source, self.state),
+                         ("history-000", "retry", "orphan"))
+
+    def test_published_approved_ledger_leaf_symlink_still_fails_discovery(self) -> None:
+        base = self.state / "host-tasks"
+        base.mkdir(mode=0o700)
+        for name in ("results", "claims", "remote-approvals"):
+            (base / name).mkdir(mode=0o700)
+        (base / "remote-approvals" / "sample.json").write_text("{}")
+        remote = self.checkout / self.source.namespace / worker.HOST_REMOTE_RESULT_DIR
+        remote.mkdir(parents=True)
+        (remote / "sample.json").symlink_to(self.root / "missing")
+        self.mocks[10].return_value = frozenset({"sample.json"})
+        for folder in ("results", "claims"):
+            leaf = base / folder / "sample.json"
+            leaf.write_text("{}")
+            with self.subTest(folder=folder):
+                with self.assertRaisesRegex(ValueError, "symlink"):
+                    worker.pending_host_task_ids(self.source, self.state)
+            leaf.unlink()
 
     def test_local_results_not_mistaken_for_remote_results(self) -> None:
         inbox = self.checkout / self.source.namespace / "tasks"

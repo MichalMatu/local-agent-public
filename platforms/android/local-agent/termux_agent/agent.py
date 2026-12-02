@@ -1,6 +1,7 @@
 """Android lifecycle and suspend fencing; Git effects stay in proven Linux Core."""
 from __future__ import annotations
 
+import hashlib
 import os
 from pathlib import Path
 import threading
@@ -16,6 +17,46 @@ from .transport import TermuxGitTransport
 
 
 SUSPEND_GAP_SECONDS = 30.0
+
+
+def _task_ref(task_id: str) -> str:
+    """Stable, non-reversible display key: task IDs can reveal private paths."""
+    return hashlib.sha256(task_id.encode('utf-8')).hexdigest()[:12]
+
+
+def safe_progress_line(event: Mapping[str, Any], task_ref: str) -> str | None:
+    """Project trusted executor fields only; never log task commands/output."""
+    kind = event.get('event')
+    if kind == 'task_started':
+        return f'TASK START ref={task_ref}'
+    if kind == 'task_finished':
+        status = event.get('status')
+        if status in ('done', 'failed', 'unknown'):
+            return f'TASK FINISHED ref={task_ref} status={status}'
+    if kind in ('command_started', 'command_finished'):
+        index, total = event.get('index'), event.get('total')
+        if not (type(index) is int and 1 <= index <= 1000 and
+                type(total) is int and index <= total <= 1000):
+            return None
+        stage = f'{index}/{total}'
+        if kind == 'command_started':
+            return f'STAGE START ref={task_ref} step={stage}'
+        code = event.get('exit_code')
+        elapsed = event.get('elapsed_seconds')
+        if not (type(code) is int and 0 <= code <= 255 and
+                type(elapsed) in (int, float) and 0 <= elapsed <= 86400):
+            return None
+        return (f'STAGE FINISHED ref={task_ref} step={stage} '
+                f'exit={code} elapsed={elapsed:.1f}s')
+    if kind == 'stage_progress':
+        index, total = event.get('index'), event.get('total')
+        current, maximum = event.get('progress_current'), event.get('progress_total')
+        if all(type(value) is int for value in (index, total, current, maximum)) and (
+                1 <= index <= total <= 1000 and 0 <= current <= maximum <= 1000000):
+            return (f'STAGE PROGRESS ref={task_ref} step={index}/{total} '
+                    f'progress={current}/{maximum}')
+    return None
+
 
 
 def suspend_gap(previous_wall: float, previous_mono: float,
@@ -77,6 +118,27 @@ class TermuxAgent(LinuxAgent):
         super().__init__(config, state)
         self.transport = TermuxGitTransport(config, state)
 
+    def intake_paused(self) -> bool:
+        """Keep the running task intact; only block the NEXT durable claim."""
+        try:
+            (self.state / 'INTAKE_PAUSED').lstat()
+        except FileNotFoundError:
+            return False
+        return True
+
+    def spool(self, envelope: dict[str, Any]) -> None:
+        """Observe durable results once; diagnostics never decide execution."""
+        super().spool(envelope)
+        try:
+            from .latency_watch import record_spool
+            record_spool(self.state, envelope)
+        except Exception as exc:
+            # Never lose or replay an immutable task because an optional
+            # observability file is missing, corrupt or read-only.
+            import sys
+            print(f"termux-agent: latency history unavailable ({type(exc).__name__})",
+                  file=sys.stderr, flush=True)
+
     def _execute(self, task: dict[str, Any]) -> dict[str, Any]:
         """UNKNOWN when Android suspends the watcher during a live command.
 
@@ -87,7 +149,18 @@ class TermuxAgent(LinuxAgent):
         uncertain = threading.Event()
         # The watcher can observe STOP/suspend between stages; propagate its
         # sticky fence into the shared executor before another shell starts.
-        executor = RuntimeExecutor(Core(Path(task['cwd'])), interruption=uncertain)
+        executor = RuntimeExecutor(
+            Core(Path(task['cwd'])), interruption=uncertain, raw_service_log=True,
+        )
+        ref = _task_ref(task['id'])
+
+        def safe_progress(event: dict[str, Any]) -> None:
+            message = safe_progress_line(event, ref)
+            if message is not None:
+                print('[termux-agent] ' + message.replace(
+                    ' ref=' + ref, ' id=' + task['id'],
+                ), flush=True)
+
         previous_wall, previous_mono = time.time(), time.monotonic()
 
         def watcher() -> None:
@@ -109,14 +182,26 @@ class TermuxAgent(LinuxAgent):
                 result = {'version': 1, 'id': task['id'], 'status': 'unknown',
                           'reason': 'stop_after_claim', 'task_digest': task_digest(task)}
             else:
-                result = executor.process_task(task)
+                result = executor.process_task(task, progress=safe_progress)
         finally:
             finished.set()
             watcher_thread.join(timeout=1.0)
         if uncertain.is_set() or self.disabled() or self.stop_requested.is_set():
             result['status'] = 'unknown'
             result['reason'] = 'android_suspend_or_stop_effects_uncertain'
+        status = result.get('status', 'unknown')
+        if status in ('done', 'failed', 'unknown'):
+            print(f"[termux-agent] TASK RESULT id={task['id']} status={status}", flush=True)
         return result
+
+    def _once_locked(self) -> dict[str, Any]:
+        """Publish receipt only after the inherited verified Git push returns."""
+        outcome = super()._once_locked()
+        if outcome.get('status') in ('done', 'failed', 'unknown'):
+            ident = outcome.get('id')
+            if isinstance(ident, str):
+                print(f'[termux-agent] GIT VERIFIED id={ident}', flush=True)
+        return outcome
 
     def serve(self, poll_seconds: float = 10.0) -> None:
         # Short owner-selected response window; Android Doze may delay wakeups.

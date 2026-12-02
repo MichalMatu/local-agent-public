@@ -35,6 +35,7 @@ ACTIVE_DOCS = (
     'docs/QUALITY_TOOLING.md',
     'docs/README.md',
     'docs/RELEASE_NOTES_V4.20.13.md',
+    'docs/RELEASE_NOTES_V4.20.16.md',
     'docs/REPOSITORY_ONBOARDING.md',
     'docs/SECURITY_MODEL.md',
     'docs/SUPPORT.md',

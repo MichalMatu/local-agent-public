@@ -118,6 +118,70 @@ class GitNetworkResilienceTests(unittest.TestCase):
         self.assertEqual(breaker.open_until, 0.0)
         self.assertEqual(process.call_count, 2)
 
+    def test_control_cooldown_is_shared_by_publication_but_not_other_checkouts(self) -> None:
+        checkout = Path("/tmp/control-circuit-publication-test")
+        other = Path("/tmp/control-circuit-service-test")
+        circuit = storage.control_network_circuit(checkout)
+        service_circuit = storage.control_network_circuit(other)
+        self.addCleanup(circuit.reset)
+        self.addCleanup(service_circuit.reset)
+        circuit.reset()
+        service_circuit.reset()
+        self.assertIs(circuit, storage.control_network_circuit(checkout / ".." / checkout.name))
+        self.assertIsNot(circuit, service_circuit)
+        core = SimpleNamespace(
+            CONTROL=checkout, CONTROL_BRANCH="agent-control",
+            process=mock.Mock(side_effect=[
+                {"exit_code": 124, "output": "", "timed_out": True},
+                {"exit_code": 0, "output": ""},
+                {"exit_code": 0, "output": ""},
+            ]),
+        )
+        with mock.patch.object(storage.time, "monotonic", return_value=100.0):
+            storage.run_git_with_network_retry(
+                core, ["git", "fetch"], checkout, retry_delays=(),
+                circuit_breaker=circuit,
+            )
+        with mock.patch.object(storage.time, "monotonic", return_value=110.0):
+            with self.assertRaisesRegex(RuntimeError, "circuit open"):
+                storage.publish_control_commit(core)
+            core.process.assert_called_once()
+            service = SimpleNamespace(
+                CONTROL=other, CONTROL_BRANCH="agent-control",
+                process=mock.Mock(return_value={"exit_code": 0, "output": ""}),
+            )
+            self.assertTrue(storage.publish_control_commit(service))
+            self.assertEqual(service.process.call_count, 2)
+        with mock.patch.object(storage.time, "monotonic", return_value=131.0):
+            self.assertTrue(storage.publish_control_commit(core))
+        self.assertEqual(core.process.call_count, 3)
+        self.assertEqual(circuit.open_until, 0.0)
+
+    def test_publication_push_failure_fences_later_control_probe(self) -> None:
+        checkout = Path("/tmp/control-circuit-push-test")
+        circuit = storage.control_network_circuit(checkout)
+        self.addCleanup(circuit.reset)
+        circuit.reset()
+        core = SimpleNamespace(
+            CONTROL=checkout, CONTROL_BRANCH="agent-control",
+            process=mock.Mock(side_effect=[
+                {"exit_code": 0, "output": ""},
+                {"exit_code": 128, "output": "Could not resolve host: github.com"},
+                {"exit_code": 128, "output": "Could not resolve host: github.com"},
+            ]),
+        )
+        with mock.patch.object(storage.time, "monotonic", return_value=100.0), mock.patch.object(storage.time, "sleep"):
+            with self.assertRaisesRegex(RuntimeError, "Could not resolve host"):
+                storage.publish_control_commit(core)
+        self.assertEqual(circuit.open_until, 130.0)
+        with mock.patch.object(storage.time, "monotonic", return_value=110.0):
+            result = storage.run_git_with_network_retry(
+                core, ["git", "ls-remote", "origin"], checkout,
+                circuit_breaker=storage.control_network_circuit(checkout),
+            )
+        self.assertTrue(result["network_circuit_open"])
+        self.assertEqual(core.process.call_count, 3)
+
     def test_remote_operator_transport_failure_opens_probe_backoff(self) -> None:
         state = remote.RemoteOperatorState(
             last_ref="a" * 40,

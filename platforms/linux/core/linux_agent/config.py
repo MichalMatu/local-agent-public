@@ -86,9 +86,16 @@ class MemoryLimitConfig:
 
 def load_memory_limit_config(environ: Mapping[str, str] | None = None) -> MemoryLimitConfig:
     source = os.environ if environ is None else environ
+    # On Android/Termux, leave about 1 GiB of headroom on the owner's
+    # ~3.5 GiB-available pilot. An explicit environment override still wins.
+    # Linux, macOS and Pi keep their existing 4096 MiB default.
+    termux = bool(source.get("TERMUX_VERSION")) or source.get("PREFIX", "").startswith(
+        "/data/data/com.termux/files/"
+    )
+    task_default_mb = 2560 if termux else 4096
     values = {}
     for field, suffix, default in (
-        ("minimum_mb", "MIN", 0), ("default_mb", "DEFAULT", 4096),
+        ("minimum_mb", "MIN", 0), ("default_mb", "DEFAULT", task_default_mb),
         ("maximum_mb", "MAX", 16384),
     ):
         name = f"LOCAL_AGENT_MEMORY_LIMIT_MB_{suffix}"

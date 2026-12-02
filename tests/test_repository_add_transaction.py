@@ -526,6 +526,7 @@ class RepositoryAddTransactionTests(unittest.TestCase):
         # Use the actual task executor inside the attached workspace adapter.
         # A personal checkout must never enter the legacy reset/clean path.
         with (
+            mock.patch.object(core, "CONTROL", self.control),
             mock.patch.object(core, "WORK", self.work),
             mock.patch.object(core, "CHECKPOINTS", self.checkpoints),
             mock.patch.object(core, "WORK_PREPARATION_MODE", "managed"),

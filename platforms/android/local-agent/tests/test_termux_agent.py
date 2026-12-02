@@ -15,7 +15,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT.parents[1] / 'linux' / 'local-agent'))
 from package import package, FILES
-from termux_agent.agent import TermuxAgent, suspend_gap, validate_private_path, validate_termux_environment
+from linux_agent.runtime.core import Core
+from termux_agent.agent import TermuxAgent, _task_ref, safe_progress_line, suspend_gap, validate_private_path, validate_termux_environment
 from termux_agent.runtime import shell_path
 from termux_agent.diagnostics import diagnose, _bundle_state, _runit_state
 from linux_agent.git_transport import GitError
@@ -51,6 +52,39 @@ class TermuxSourceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_termux_environment({'HOME': str(home), 'PREFIX': '/tmp/usr'}, require_device=False)
 
+    def test_progress_log_projection_is_bounded_and_never_discloses_output(self):
+        ref = _task_ref('private-project-user-secret-task')
+        self.assertEqual(len(ref), 12)
+        self.assertNotIn('secret', ref)
+        self.assertEqual(safe_progress_line(
+            {'event': 'task_started', 'task_id': 'super-secret'}, ref),
+            f'TASK START ref={ref}')
+        self.assertEqual(safe_progress_line(
+            {'event': 'command_started', 'index': 1, 'total': 2,
+             'command': 'cat /secret/api-key'}, ref),
+            f'STAGE START ref={ref} step=1/2')
+        self.assertEqual(safe_progress_line(
+            {'event': 'command_finished', 'index': 1, 'total': 2,
+             'command': 'cat /secret/api-key', 'exit_code': 0,
+             'elapsed_seconds': 3.22, 'output': 'TOKEN=secret'}, ref),
+            f'STAGE FINISHED ref={ref} step=1/2 exit=0 elapsed=3.2s')
+        self.assertEqual(safe_progress_line(
+            {'event': 'stage_progress', 'index': 2, 'total': 2,
+             'progress_current': 3, 'progress_total': 8,
+             'message': 'TOKEN=secret'}, ref),
+            f'STAGE PROGRESS ref={ref} step=2/2 progress=3/8')
+        self.assertIsNone(safe_progress_line(
+            {'event': 'stage_progress', 'index': 1, 'total': 2,
+             'progress_current': 'token', 'progress_total': 10}, ref))
+        self.assertIsNone(safe_progress_line(
+            {'event': 'command_finished', 'index': 1, 'total': 1,
+             'exit_code': 999, 'elapsed_seconds': 2}, ref))
+
+    def test_raw_service_log_requested_only_by_selected_termux_executor(self):
+        # The Mac/Debian shared executor default remains summary-safe.
+        from linux_agent.runtime.executor import RuntimeExecutor
+        self.assertFalse(RuntimeExecutor(Core(self.home))._raw_service_log)
+
     def test_shell_and_suspend_detection(self):
         self.assertEqual(shell_path(self.prefix), self.prefix / 'bin' / 'sh')
         self.assertFalse(suspend_gap(1, 1, 2, 2))
@@ -62,6 +96,8 @@ class TermuxSourceTests(unittest.TestCase):
         output = self.root / 'stage'
         manifest = package(output, 'a' * 40)
         self.assertTrue(all((output / 'linux_agent' / p).is_file() for p in FILES))
+        self.assertIn('linux_agent/foundation/state_io.py', manifest['files_sha256'])
+        self.assertIn('linux_agent/foundation/buffers.py', manifest['files_sha256'])
         self.assertFalse((output / 'linux_agent' / 'service_upgrade.py').exists())
         self.assertEqual(json.loads((output / 'manifest.json').read_text()), manifest)
         with self.assertRaises(ValueError):
@@ -114,6 +150,22 @@ class TermuxWireTests(TermuxSourceTests):
             'commit', '-m', 'enqueue', cwd=self.writer)
         git('push', cwd=self.writer)
 
+    def test_intake_pause_keeps_task_unclaimed_and_resume_runs_normally(self):
+        marker = self.home / 'pause-canary'
+        self.send(commands=[f"printf paused > '{marker}'"])
+        self.state.mkdir(mode=0o700, parents=True, exist_ok=True)
+        pause = self.state / 'INTAKE_PAUSED'
+        pause.write_text('paused\\n')
+        self.assertTrue(self.agent.intake_paused())
+        self.assertFalse(self.agent.disabled(), 'pause must not emulate emergency STOP')
+        self.assertEqual(self.agent.once()['status'], 'paused')
+        self.assertFalse(self.agent._claim_path('termux-canary').exists())
+        self.assertFalse(marker.exists())
+        pause.unlink()
+        self.assertFalse(self.agent.intake_paused())
+        self.assertEqual(self.agent.once()['status'], 'done')
+        self.assertEqual(marker.read_text(), 'paused')
+
     def test_isolated_git_roundtrip_and_no_replay(self):
         marker = self.home / 'marker'
         self.send(commands=[f"printf x >> '{marker}'"])
@@ -144,10 +196,10 @@ class TermuxWireTests(TermuxSourceTests):
         observed = threading.Event()
         real_process_task = RuntimeExecutor.process_task
 
-        def after_stop(executor, pending):
+        def after_stop(executor, pending, **kwargs):
             (self.state / 'EMERGENCY_STOP').write_text('disabled\\n')
             self.assertTrue(observed.wait(3), 'Termux STOP watcher did not run')
-            return real_process_task(executor, pending)
+            return real_process_task(executor, pending, **kwargs)
 
         with (
             mock.patch.object(

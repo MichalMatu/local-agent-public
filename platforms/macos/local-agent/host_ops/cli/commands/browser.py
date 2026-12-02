@@ -30,6 +30,7 @@ from local_agent.host_ops.capabilities.local.browser import (
 from local_agent.host_ops.core.execution import ExecutionLimits
 
 from .browser_session import run_browser_session
+from .visual_qa import run_visual_qa_command
 
 
 def run_inspect(
@@ -432,6 +433,8 @@ def run_attach_reload(
 
 
 def run_command(args: argparse.Namespace) -> int:
+    if args.browser_command == "visual-qa":
+        return run_visual_qa_command(args)
     if args.browser_command == "inspect":
         return run_inspect(
             endpoints=args.endpoints,

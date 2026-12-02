@@ -4,6 +4,7 @@ import json
 import os
 import tempfile
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from unittest import mock
 
@@ -11,6 +12,7 @@ import local_agent.foundation.core as core
 import local_agent.repository.worker as worker
 import local_agent.daemon.service as agentd
 from local_agent.repository.context import RepositoryContext
+from local_agent.runtime import host_claim_snapshot
 
 
 class RepositoryControlTests(unittest.TestCase):
@@ -150,9 +152,28 @@ class RepositoryControlTests(unittest.TestCase):
         self.assertEqual(payload["repository_id"], "project-a")
         self.assertEqual(payload["state"], "idle")
 
+    def test_repository_status_does_not_scan_or_publish_host_history(self) -> None:
+        worker.bind_repository(self.repository)
+        with (
+            mock.patch.object(
+                host_claim_snapshot, "observe_host_claims", wraps=host_claim_snapshot.observe_host_claims,
+            ) as census,
+            mock.patch.object(agentd, "publish_control_json") as publish,
+        ):
+            worker.publish_repository_status(self.repository, "idle")
+        census.assert_not_called()
+        local_status = json.loads(agentd.LOCAL_STATUS_PATH.read_text(encoding="utf-8"))
+        remote_status = publish.call_args.args[1]
+        self.assertEqual(local_status, remote_status)
+        self.assertEqual(remote_status["state"], "idle")
+        self.assertEqual(remote_status["repository_id"], "project-a")
+        self.assertNotIn("host_claims", remote_status)
+
     def test_worker_turn_restores_legacy_daemon_version(self) -> None:
         original = agentd.DAEMON_VERSION
-        with mock.patch.object(worker, "sync_control_quietly"), mock.patch.object(
+        with mock.patch.object(
+            worker, "macos_task_admission", return_value=nullcontext()
+        ), mock.patch.object(worker, "sync_control_quietly"), mock.patch.object(
             agentd, "recover_stale_claims"
         ), mock.patch.object(agentd, "recover_invalid_task_files"), mock.patch.object(
             worker, "handle_repository_control"

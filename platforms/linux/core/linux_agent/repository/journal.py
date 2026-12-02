@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from linux_agent.foundation.process import atomic_write_text, fsync_directory
+from linux_agent.foundation.state_io import read_bounded_state_file
 from linux_agent.repository.projects import Project
 
 _ID = re.compile(r"^[A-Za-z0-9._-]{1,200}$")
@@ -107,7 +108,9 @@ class ProjectJournal:
         if path.stat().st_size > 4096:
             raise ValueError("oversized project claim")
         try:
-            value = json.loads(path.read_bytes(), object_pairs_hook=_pairs)
+            value = json.loads(read_bounded_state_file(
+                path, 4096, label="corrupt project claim"
+            ), object_pairs_hook=_pairs)
         except (OSError, ValueError, UnicodeDecodeError) as exc:
             raise ValueError("corrupt project claim") from exc
         expected = {
@@ -157,7 +160,9 @@ class ProjectJournal:
         if path.is_symlink():
             raise ValueError("project result spool must not be symlinked")
         if path.exists():
-            if path.read_bytes() != encoded:
+            if read_bounded_state_file(
+                path, 1024 * 1024, label="invalid project result spool"
+            ) != encoded:
                 raise ValueError("immutable project result conflict")
         else:
             atomic_write_text(path, encoded.decode("utf-8"))
@@ -173,9 +178,9 @@ class ProjectJournal:
         for path in sorted(directory.glob("*.json")):
             if path.is_symlink() or not _ID.fullmatch(path.stem) or not path.is_file():
                 raise ValueError("unsafe project result spool")
-            blob = path.read_bytes()
-            if len(blob) > 1024 * 1024:
-                raise ValueError("oversized project result spool")
+            blob = read_bounded_state_file(
+                path, 1024 * 1024, label="oversized or unsafe project result spool"
+            )
             try:
                 item = json.loads(blob, object_pairs_hook=_pairs)
             except (ValueError, UnicodeDecodeError) as exc:

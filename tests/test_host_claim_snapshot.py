@@ -12,7 +12,7 @@ from unittest import mock
 import local_agent.daemon.service as agentd
 from local_agent.cli.diagnostics import build_parser
 from local_agent.cli.host_claims import command_host_claims
-from local_agent.runtime.host_claim_snapshot import MAX_RECORDS, observe_host_claims
+from local_agent.runtime.host_claim_snapshot import observe_host_claims
 from local_agent.supervisor import orchestrator
 
 
@@ -93,6 +93,7 @@ class HostClaimSnapshotTests(unittest.TestCase):
         self.assertEqual(result["status"], "unverified")
         self.assertEqual(result["claims_state"], "unknown")
         self.assertIsNone(result["claim_files"])
+        self.assertEqual(result["warnings"], ["host_task_record_unsafe"])
         (folder / "foreign.json").unlink()
         folder.chmod(0o777)
         self.assertEqual(observe_host_claims(state_root=self.root)["status"], "unverified")
@@ -105,14 +106,34 @@ class HostClaimSnapshotTests(unittest.TestCase):
             state_root=Path("relative"),
         )["claims_state"], "unknown")
         folder = self._folder("results")
-        for index in range(MAX_RECORDS + 1):
+        record_count = 4097
+        for index in range(record_count):
             path = folder / f"{index}.json"
             path.touch(mode=0o600)
-        result = observe_host_claims(state_root=self.root)
+        result = observe_host_claims(state_root=self.root, max_records=4096)
         self.assertEqual(result["status"], "unverified")
         self.assertIsNone(result["result_files"])
+        self.assertEqual(result["warnings"], ["host_task_record_limit_exceeded"])
+        args = build_parser().parse_args(["host-claims", "--state-root", str(self.root)])
+        capture = io.StringIO()
+        with contextlib.redirect_stdout(capture):
+            self.assertEqual(command_host_claims(args), 0)
+        self.assertEqual(json.loads(capture.getvalue())["result_files"], record_count)
 
-    def test_cli_and_daemon_status_include_census_without_mutation(self) -> None:
+    def test_explicit_census_boundary_and_retired_records(self) -> None:
+        self._record("claims", "retired")
+        self._record("claims", "unresolved")
+        self._record("retired-results", "retired")
+        self._record("requests", "retired")
+        result = observe_host_claims(state_root=self.root, max_records=2)
+        self.assertEqual(result["claim_files"], 2)
+        self.assertEqual(result["unresolved_claims"], 1)
+        self.assertEqual(result["requests_without_result"], 0)
+        for limit in (True, 0, 100_001):
+            result = observe_host_claims(state_root=self.root, max_records=limit)
+            self.assertEqual(result["warnings"], ["invalid_host_task_record_limit"])
+
+    def test_cli_census_and_daemon_worker_status_are_independent(self) -> None:
         self._record("claims", "unresolved")
         args = build_parser().parse_args(["host-claims", "--state-root", str(self.root)])
         capture = io.StringIO()
@@ -124,10 +145,9 @@ class HostClaimSnapshotTests(unittest.TestCase):
             mock.patch.object(agentd, "self_revision", return_value="a" * 40),
         ):
             result = agentd.daemon_status_payload("idle")
-        self.assertEqual(result["host_claims"]["claims_state"], "nonempty")
+        self.assertNotIn("host_claims", result)
         self.assertFalse(result["active_workers_observed"])
         self.assertIsNone(result["active_worker_count"])
-        self.assertIsNone(result["host_claims"]["restart_safe"])
 
     def test_local_supervisor_distinguishes_zero_from_active(self) -> None:
         state_file = self.root / "status.json"
@@ -140,6 +160,7 @@ class HostClaimSnapshotTests(unittest.TestCase):
             empty = json.loads(state_file.read_text())
             self.assertEqual(empty["active_worker_count"], 0)
             self.assertTrue(empty["active_workers_observed"])
+            self.assertNotIn("host_claims", empty)
             slot = orchestrator.RunningWorker(
                 "repository-a", mock.Mock(), 1.0,
             )

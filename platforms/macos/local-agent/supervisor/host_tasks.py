@@ -37,6 +37,7 @@ from local_agent.supervisor.macos_release_admission import (
 
 HOST_TASK_VERSION = 1
 MAX_LOCAL_REQUEST_BYTES = 4 * 1024 * 1024
+MAX_RETIRED_RESULT_BYTES = 4096
 _TASK_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,120}$")
 _DISALLOWED = frozenset({
     "repository", "repository_id", "target_repository_id", "agent_binding",
@@ -70,10 +71,10 @@ def _require_private_dir(path: Path, *, create: bool = False) -> None:
         raise ValueError("host task state directory owner differs from current OS user")
 
 
-def _load_private_request(path: Path) -> dict[str, Any]:
+def _load_private_request(path: Path, *, max_bytes: int = MAX_LOCAL_REQUEST_BYTES) -> dict[str, Any]:
     if path.is_symlink():
         raise ValueError("host task request must not be a symlink")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     descriptor = os.open(path, flags)
     try:
         info = os.fstat(descriptor)
@@ -81,11 +82,11 @@ def _load_private_request(path: Path) -> dict[str, Any]:
             raise ValueError("host task request must be a private regular file")
         if os.name == "posix" and info.st_uid != os.getuid():
             raise ValueError("host task request has a different owner")
-        if not 0 < info.st_size <= MAX_LOCAL_REQUEST_BYTES:
+        if not 0 < info.st_size <= max_bytes:
             raise ValueError("host task request exceeds the byte limit")
         with os.fdopen(descriptor, "rb", closefd=False) as stream:
-            raw = stream.read(MAX_LOCAL_REQUEST_BYTES + 1)
-        if len(raw) > MAX_LOCAL_REQUEST_BYTES:
+            raw = stream.read(max_bytes + 1)
+        if len(raw) > max_bytes:
             raise ValueError("host task request exceeds the byte limit")
         task = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_pairs)
     finally:
@@ -216,6 +217,67 @@ def _host_task_turn(base: Path) -> Iterator[None]:
         os.close(handle)
 
 
+class HostRetentionBusy(RuntimeError):
+    """Maintenance and remote worker turns must never overlap."""
+
+
+@contextlib.contextmanager
+def host_payload_lease(state_dir: Path, *, exclusive: bool = False) -> Iterator[None]:
+    root = Path(state_dir)
+    info = root.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+            or info.st_mode & 0o022):
+        raise ValueError("unsafe host retention state root")
+    # Creating a lock must not stage an unapproved host-task ledger.
+    path = root / "host-payload-retention.lock"
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+                 | getattr(os, "O_NONBLOCK", 0), 0o600)
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_mode & 0o077 or info.st_nlink != 1):
+            raise ValueError("unsafe host retention lock")
+        try:
+            fcntl.flock(fd, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise HostRetentionBusy("host retention or remote worker active") from exc
+        yield
+    finally:
+        os.close(fd)
+
+
+def retired_host_result(base: Path, task_id: str, *, identity: HostIdentity | None = None) -> dict[str, Any] | None:
+    """A private terminal receipt is a permanent no-replay fence."""
+    if not _TASK_ID_RE.fullmatch(task_id):
+        raise ValueError("unsafe retired task ID")
+    directory = base / "retired-results"
+    if not directory.exists() and not directory.is_symlink():
+        return None
+    _require_private_dir(directory)
+    path = directory / f"{task_id}.json"
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return None
+    _require_private_dir(base)
+    record = _load_private_request(path, max_bytes=MAX_RETIRED_RESULT_BYTES)
+    if (set(record) != {"version", "id", "target_host_id", "target_installation_id",
+                        "task_digest", "status", "result_oid"}
+            or type(record["version"]) is not int or record["version"] != 1
+            or record["id"] != task_id or record["status"] not in ("done", "failed")
+            or not all(isinstance(record[k], str) and record[k]
+                       for k in ("target_host_id", "target_installation_id"))
+            or not isinstance(record["task_digest"], str)
+            or not re.fullmatch("[0-9a-f]{64}", record["task_digest"])
+            or not isinstance(record["result_oid"], str)
+            or not re.fullmatch("(?:[0-9a-f]{40}|[0-9a-f]{64})", record["result_oid"])):
+        raise ValueError("invalid retired host result")
+    if identity is not None and (record["target_host_id"], record["target_installation_id"]) != (
+            identity.host_id, identity.installation_id):
+        raise ValueError("retired host result identity mismatch")
+    return record
+
+
 def recover_interrupted_local_tasks(state_dir: Path) -> int:
     """Recover only when no live task runner owns the machine's host ledger."""
     base = Path(state_dir) / "host-tasks"
@@ -244,6 +306,12 @@ def _recover_interrupted_local_tasks_unlocked(state_dir: Path) -> int:
         entry = _load_private_request(claim)
         if entry.get("id") != claim.stem or not isinstance(entry.get("task_digest"), str):
             raise ValueError("invalid host task claim record")
+        retired = retired_host_result(base, claim.stem)
+        if retired is not None:
+            if any(retired[key] != entry.get(key) for key in (
+                    "task_digest", "target_host_id", "target_installation_id")):
+                raise ValueError("retired host result claim mismatch")
+            continue
         _durable_private_result(output, {
             "id": claim.stem, "task_digest": entry["task_digest"],
             "status": "unknown", "failure_reason": "interrupted_execution",
@@ -265,6 +333,8 @@ def record_rejected_host_task(
         raise ValueError("rejected host task targets a different installation")
     base = Path(state_dir) / "host-tasks"
     with _host_task_turn(base):
+        if retired_host_result(base, task_id, identity=identity) is not None:
+            raise ValueError("retired host task cannot be rejected or replayed")
         if operator_local.is_disabled():
             raise ValueError("operator disabled before host task rejection")
         results = base / "results"
@@ -329,6 +399,8 @@ def _run_local_host_task_unlocked(
         _require_private_dir(directory, create=True)
     if operator_local.is_disabled():
         raise ValueError("Local Agent has been disabled by the operator")
+    if retired_host_result(base, task_id, identity=source) is not None:
+        return None  # even if old request/claim was removed, never execute again
     req_path = requests / f"{task_id}.json"
     task = _load_private_request(req_path)
     normalized, workspace = validate_local_host_task(task, source)
